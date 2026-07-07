@@ -1,0 +1,1864 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Red Bull Summoner's Maze — Demo</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#070d05;overflow:hidden;}
+  body{display:flex;align-items:center;justify-content:center;}
+  canvas{image-rendering:pixelated;image-rendering:crisp-edges;display:block;}
+</style>
+</head>
+<body>
+<canvas id="game" width="768" height="528"></canvas>
+<script>
+"use strict";
+
+/* ================================================================
+   RED BULL SUMMONER'S MAZE — playable demo, PHASE 2
+   (real minigames, autonomous enemy team, upgraded 16-bit look)
+
+   Summoner's Rift carved into a corn maze. You lead TEAM LUDWIG
+   (5 creators, caterpillar-style) from the SW base. TEAM TYLER1
+   runs their OWN jungle from the NE — slowly, on their own — and
+   once their camps are done they come for YOUR towers. Race them:
+   clear camps for gold + items, smash their 3 towers, buy the
+   Nexus kill. Dragon & Baron pits = 5v5 team-fight minigames.
+   A Rift Herald hides in the maze — it deletes a tower for free.
+
+   MINIGAMES (per the concept deck):
+     Gromp/Wolves/Raptors/Krugs  item build puzzle    5 gold
+     Scuttle                     spear-throw chase    8 gold
+     Red/Blue Buff               Jhin ult targets    10 gold
+     Dragon                      skill-shot relay + Smite   30 gold
+     Baron                       Mundo dodgeball 5v5        30 gold
+     Rift Herald (hidden)        Smite duel     free tower kill
+   Swap which game runs at which camp in CONFIG.CHALLENGE_MAP.
+
+   CONTROLS: arrows/WASD move · ENTER/SPACE confirm · ESC back
+             I items · TAB minimap · M mute
+
+   TUNE EVERYTHING BELOW. Refresh the page to apply.
+   ================================================================ */
+const CONFIG = {
+
+  // ---- ROSTERS (edit freely; 5 per team; ~10 chars fit the HUD)
+  TEAM_BLUE: {
+    name: "TEAM LUDWIG",
+    roster: ["Ludwig", "Creator2", "Creator3", "Creator4", "Creator5"],
+  },
+  TEAM_RED: {
+    name: "TEAM TYLER1",
+    roster: ["Tyler1", "xPeke", "Doublelift", "Imaqtpie", "Rekkles"],
+  },
+
+  // ---- WHICH MINIGAME RUNS WHERE ---------------------------------
+  // games: "build" (item recipes) · "spear" (Nidalee throw) ·
+  //        "jhin" (ult targets) · "relay" (skill shots + Smite) ·
+  //        "dodgeball" (Mundo 5v5) · "smite" (solo Smite duel)
+  CHALLENGE_MAP: {
+    puzzle:  "build",      // the 4 starter jungle camps
+    scuttle: "spear",
+    buff:    "jhin",
+    dragon:  "relay",
+    baron:   "dodgeball",
+    herald:  "smite",
+  },
+
+  // ---- GOLD ECONOMY (from the concept deck) ---------------------
+  GOLD: {
+    puzzle:    5,   // Gromp, Wolves, Raptors, Krugs
+    scuttle:   8,
+    buff:     10,
+    teamfight: 30,  // Dragon / Baron, winner takes all
+    herald:   15,   // paid out only if no towers are left to smash
+  },
+  TOWER_COST: 15,   // gold to bring down one enemy tower
+  NEXUS_COST: 20,   // gold to end the game once towers are down
+
+  // ---- THE OTHER TEAM (autonomous) --------------------------------
+  ENEMY: {
+    ENABLED: true,
+    MOVE_MS: 400,      // ms per tile — bigger = slower than you (130)
+    CAMP_SECS: 20,     // how long they take to clear one camp
+    TOWER_SECS: 12,    // how long they take to smash one of YOUR towers
+  },
+
+  // ---- FEEL -----------------------------------------------------
+  MOVE_MS: 130,     // ms per tile step (lower = faster party)
+  TILE: 16,         // source tile size in px
+  SCALE: 3,         // on-screen zoom (16 x 3 = 48px tiles)
+
+  // ---- MINIGAME TUNING -------------------------------------------
+  SPEAR: { throws: 3, hitsNeeded: 2, monsterSpeed: 110, spearSpeed: 560 },
+  JHIN:  { shots: 4, hitsNeeded: 3, sweepSecs: 1.6 },
+  BUILD: { seconds: 15 },
+  RELAY: { seconds: 25, zoneWidths: [90, 72, 56, 44], markerSpeed: 330 },
+  SMITE: { hp: 1400, smiteDamage: 900, drainMin: 380, drainMax: 720 },
+  DODGE: { teamSize: 5, throwCooldown: 0.7, enemyThrowEvery: [0.8, 1.5] },
+
+  START_MUTED: false,
+};
+
+/* ================================================================ */
+
+// ------------------------------------------------ tiny helpers
+const cvs = document.getElementById("game");
+const g = cvs.getContext("2d");
+g.imageSmoothingEnabled = false;
+const VW = 768, VH = 528;
+const TS = CONFIG.TILE * CONFIG.SCALE;    // 48px on-screen tile
+const MW = 48, MH = 48;
+const MPX = MW * TS, MPY = MH * TS;
+
+function fitCanvas() {
+  const a = Math.min(window.innerWidth / VW, window.innerHeight / VH);
+  cvs.style.width = Math.floor(VW * a) + "px";
+  cvs.style.height = Math.floor(VH * a) + "px";
+}
+window.addEventListener("resize", fitCanvas); fitCanvas();
+
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const rnd = (a, b) => a + Math.random() * (b - a);
+function srand(x, y) { let n = (x * 374761393 + y * 668265263) | 0; n = (n ^ (n >> 13)) * 1274126177; return ((n ^ (n >> 16)) >>> 0) / 4294967296; }
+function mkc(w, h) { const c = document.createElement("canvas"); c.width = w; c.height = h; const x = c.getContext("2d"); x.imageSmoothingEnabled = false; return [c, x]; }
+
+// auto-outline a sprite (dark 1px silhouette on all sides)
+function outline(src, col) {
+  const [m, mx] = mkc(src.width, src.height);
+  mx.drawImage(src, 0, 0);
+  mx.globalCompositeOperation = "source-in";
+  mx.fillStyle = col || "#191231"; mx.fillRect(0, 0, m.width, m.height);
+  const [o, ox] = mkc(src.width + 2, src.height + 2);
+  for (const [dx, dy] of [[0, 1], [2, 1], [1, 0], [1, 2]]) ox.drawImage(m, dx, dy);
+  ox.drawImage(src, 1, 1);
+  return o;
+}
+
+// ------------------------------------------------ audio (chiptune bleeps)
+const Snd = {
+  ctx: null, master: null, muted: CONFIG.START_MUTED,
+  init() {
+    if (this.ctx) return;
+    try {
+      this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.16;
+      this.master.connect(this.ctx.destination);
+    } catch (e) { /* no audio, game still runs */ }
+  },
+  tone(f, dur, type, when, vol) {
+    if (!this.ctx || this.muted) return;
+    const t = this.ctx.currentTime + (when || 0);
+    const o = this.ctx.createOscillator(), gn = this.ctx.createGain();
+    o.type = type || "square"; o.frequency.value = f;
+    gn.gain.setValueAtTime(vol || 0.9, t);
+    gn.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(gn); gn.connect(this.master);
+    o.start(t); o.stop(t + dur + 0.03);
+  },
+  noise(dur, when, vol) {
+    if (!this.ctx || this.muted) return;
+    const sr = this.ctx.sampleRate, n = Math.floor(sr * dur);
+    const buf = this.ctx.createBuffer(1, n, sr), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    const s = this.ctx.createBufferSource(); s.buffer = buf;
+    const gn = this.ctx.createGain(); gn.gain.value = vol || 0.8;
+    const f = this.ctx.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 900;
+    s.connect(f); f.connect(gn); gn.connect(this.master);
+    s.start(this.ctx.currentTime + (when || 0));
+  },
+  blip()    { this.tone(700, 0.06); },
+  confirm() { this.tone(660, 0.07); this.tone(990, 0.09, "square", 0.07); },
+  deny()    { this.tone(170, 0.16, "square", 0, 0.7); },
+  gold()    { [523, 659, 784, 1046].forEach((f, i) => this.tone(f, 0.09, "triangle", i * 0.055, 0.9)); },
+  crumble() { this.noise(0.55, 0, 1); this.tone(110, 0.45, "sawtooth", 0, 0.5); },
+  fight()   { this.tone(196, 0.12); this.tone(196, 0.12, "square", 0.16); this.tone(147, 0.34, "square", 0.32); },
+  throwSnd(){ this.tone(320, 0.1, "sawtooth", 0, 0.5); },
+  hit()     { this.tone(880, 0.06); this.tone(1320, 0.1, "square", 0.05); },
+  miss()    { this.tone(220, 0.12, "triangle", 0, 0.6); },
+  smite()   { this.tone(140, 0.2, "sawtooth", 0, 0.9); this.tone(1046, 0.25, "square", 0.05, 0.8); },
+  fanfare() {
+    const m = [[523,.12],[523,.12],[523,.12],[523,.34],[415,.34],[466,.34],[523,.24],[466,.13],[523,.6]];
+    let t = 0;
+    for (const [f, d] of m) { this.tone(f, d, "square", t, 0.9); this.tone(f / 2, d, "triangle", t, 0.5); t += (d < 0.2 ? d + 0.02 : d + 0.06); }
+  },
+  dirge() {
+    const m = [[392,.3],[370,.3],[349,.3],[330,.8]];
+    let t = 0;
+    for (const [f, d] of m) { this.tone(f, d, "triangle", t, 0.8); t += d + 0.08; }
+  },
+};
+
+// ------------------------------------------------ 5x7 bitmap font
+const GLYPHS = {
+  A:[14,17,17,31,17,17,17], B:[30,17,30,17,17,17,30], C:[14,17,16,16,16,17,14],
+  D:[30,17,17,17,17,17,30], E:[31,16,30,16,16,16,31], F:[31,16,30,16,16,16,16],
+  G:[14,17,16,23,17,17,15], H:[17,17,31,17,17,17,17], I:[14,4,4,4,4,4,14],
+  J:[7,2,2,2,2,18,12],      K:[17,18,28,18,17,17,17], L:[16,16,16,16,16,16,31],
+  M:[17,27,21,21,17,17,17], N:[17,25,21,19,17,17,17], O:[14,17,17,17,17,17,14],
+  P:[30,17,17,30,16,16,16], Q:[14,17,17,17,21,18,13], R:[30,17,17,30,20,18,17],
+  S:[15,16,16,14,1,1,30],   T:[31,4,4,4,4,4,4],       U:[17,17,17,17,17,17,14],
+  V:[17,17,17,17,17,10,4],  W:[17,17,17,21,21,27,17], X:[17,17,10,4,10,17,17],
+  Y:[17,17,10,4,4,4,4],     Z:[31,1,2,4,8,16,31],
+  "0":[14,17,19,21,25,17,14],"1":[4,12,4,4,4,4,14],  "2":[14,17,1,6,8,16,31],
+  "3":[30,1,1,14,1,1,30],   "4":[2,6,10,18,31,2,2],  "5":[31,16,30,1,1,17,14],
+  "6":[14,16,30,17,17,17,14],"7":[31,1,2,4,8,8,8],   "8":[14,17,17,14,17,17,14],
+  "9":[14,17,17,15,1,1,14],
+  " ":[0,0,0,0,0,0,0],      ".":[0,0,0,0,0,12,12],   ",":[0,0,0,0,0,4,8],
+  "!":[4,4,4,4,4,0,4],      "?":[14,17,1,6,4,0,4],   "'":[4,4,8,0,0,0,0],
+  "-":[0,0,0,14,0,0,0],     ":":[0,12,12,0,12,12,0], "/":[1,2,2,4,8,8,16],
+  "(":[2,4,8,8,8,4,2],      ")":[8,4,2,2,2,4,8],     "[":[14,8,8,8,8,8,14],
+  "]":[14,2,2,2,2,2,14],    "+":[0,4,4,31,4,4,0],    ">":[8,4,2,1,2,4,8],
+  "=":[0,0,31,0,31,0,0],    "<":[2,4,8,16,8,4,2],
+};
+function text(str, x, y, sc, color) {
+  sc = sc || 2; g.fillStyle = color || "#f8f8f8";
+  str = String(str).toUpperCase();
+  let cx = x;
+  for (const ch of str) {
+    const gl = GLYPHS[ch] || GLYPHS[" "];
+    for (let r = 0; r < 7; r++) {
+      const row = gl[r];
+      for (let b = 0; b < 5; b++) if (row & (16 >> b)) g.fillRect(cx + b * sc, y + r * sc, sc, sc);
+    }
+    cx += 6 * sc;
+  }
+}
+const textW = (s, sc) => String(s).length * 6 * (sc || 2) - (sc || 2);
+function textC(str, cx, y, sc, color) { text(str, Math.round(cx - textW(str, sc) / 2), y, sc, color); }
+function textSh(str, x, y, sc, color, shadow) {
+  text(str, x + sc, y + sc, sc, shadow || "#141031");
+  text(str, x, y, sc, color);
+}
+function textCSh(str, cx, y, sc, color, shadow) {
+  textSh(str, Math.round(cx - textW(str, sc) / 2), y, sc, color, shadow);
+}
+function wrapText(s, max) {
+  const out = []; let line = "";
+  for (const w of String(s).split(" ")) {
+    if ((line + " " + w).trim().length > max) { out.push(line.trim()); line = w; }
+    else line += " " + w;
+  }
+  if (line.trim()) out.push(line.trim());
+  return out;
+}
+
+// FF-style gradient window with double border
+function windowBox(x, y, w, h) {
+  const grd = g.createLinearGradient(0, y, 0, y + h);
+  grd.addColorStop(0, "#2c41cf"); grd.addColorStop(0.5, "#15229e"); grd.addColorStop(1, "#0a1170");
+  g.fillStyle = grd; g.fillRect(x + 1, y + 1, w - 2, h - 2);
+  g.fillStyle = "#0c0a2a";
+  g.fillRect(x, y, w, 1); g.fillRect(x, y + h - 1, w, 1);
+  g.fillRect(x, y, 1, h); g.fillRect(x + w - 1, y, 1, h);
+  g.fillStyle = "#f4f4f8";
+  g.fillRect(x + 2, y + 2, w - 4, 3); g.fillRect(x + 2, y + h - 5, w - 4, 3);
+  g.fillRect(x + 2, y + 2, 3, h - 4); g.fillRect(x + w - 5, y + 2, 3, h - 4);
+  g.fillStyle = "#8e9cf2";
+  g.fillRect(x + 7, y + 7, w - 14, 1); g.fillRect(x + 7, y + h - 8, w - 14, 1);
+  g.fillRect(x + 7, y + 7, 1, h - 14); g.fillRect(x + w - 8, y + 7, 1, h - 14);
+  g.fillStyle = "#0c0a2a";
+  for (const [cx2, cy2] of [[x, y], [x + w - 2, y], [x, y + h - 2], [x + w - 2, y + h - 2]])
+    g.fillRect(cx2, cy2, 2, 2);
+}
+function dimScreen(a) { g.fillStyle = "rgba(6,6,22," + (a || 0.55) + ")"; g.fillRect(0, 0, VW, VH); }
+
+// ------------------------------------------------ tileset (16px, pre-rendered)
+const T = { CORN: 0, DIRT: 1, WATER: 2, BASE: 3, BRIDGE: 4, SHALLOW: 5 };
+const WALKABLE = [false, true, false, true, true, true];
+const tiles = {};
+
+function buildTiles() {
+  // corn hedge walls — canopy highlight top, deep shade bottom (3 variants)
+  tiles[T.CORN] = [0, 1, 2].map(v => {
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#123a11"; x.fillRect(0, 0, 16, 16);
+    x.fillStyle = "#0c290c"; x.fillRect(0, 13, 16, 3);
+    for (let i = 0; i < 4; i++) {
+      const sx = 1 + i * 4 + (v % 2);
+      x.fillStyle = "#245f1a"; x.fillRect(sx, 1, 2, 14);
+      x.fillStyle = "#3f8f2b"; x.fillRect(sx, 1, 1, 14);
+      x.fillStyle = "#55b23a";
+      x.fillRect(sx - 1, 2 + ((i * 3 + v * 2) % 5), 3, 1);
+      x.fillRect(sx, 8 + ((i * 5 + v) % 5), 3, 1);
+      if ((i + v) % 2) {
+        const cy = 4 + ((i * 7 + v * 3) % 7);
+        x.fillStyle = "#eecb45"; x.fillRect(sx, cy, 2, 3);
+        x.fillStyle = "#b8922a"; x.fillRect(sx + 1, cy + 1, 1, 2);
+      }
+    }
+    x.fillStyle = "#4d9c38";
+    for (let i = 0; i < 8; i++) if ((i * 5 + v) % 3) x.fillRect(i * 2, 0, 2, 1);
+    return c;
+  });
+  // dirt paths (3 variants, one with grass tufts)
+  tiles[T.DIRT] = [0, 1, 2].map(v => {
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#cda468"; x.fillRect(0, 0, 16, 16);
+    x.fillStyle = "#b98e50";
+    for (let i = 0; i < 7; i++) x.fillRect((i * 5 + v * 3) % 15, (i * 7 + v * 5) % 15, 2, 1);
+    x.fillStyle = "#e2c184";
+    for (let i = 0; i < 5; i++) x.fillRect((i * 7 + v * 2 + 3) % 14, (i * 3 + 6 + v) % 14, 2, 1);
+    x.fillStyle = "#9b7846";
+    x.fillRect((3 + v * 5) % 13, (9 + v * 3) % 13, 2, 2);
+    x.fillStyle = "#dfc08b"; x.fillRect((3 + v * 5) % 13, (9 + v * 3) % 13, 1, 1);
+    if (v === 2) {
+      x.fillStyle = "#4f9a3c";
+      x.fillRect(3, 3, 1, 2); x.fillRect(4, 2, 1, 3); x.fillRect(11, 10, 1, 2); x.fillRect(12, 9, 1, 3);
+    }
+    return c;
+  });
+  // river water (3 animation frames)
+  tiles[T.WATER] = [0, 1, 2].map(f => {
+    const [c, x] = mkc(16, 16);
+    const grd = x.createLinearGradient(0, 0, 0, 16);
+    grd.addColorStop(0, "#3c74e8"); grd.addColorStop(1, "#2350bc");
+    x.fillStyle = grd; x.fillRect(0, 0, 16, 16);
+    x.fillStyle = "#1a3d9a";
+    x.fillRect((f * 5) % 12, 3, 6, 1); x.fillRect((8 + f * 5) % 12, 11, 6, 1);
+    x.fillStyle = "#8fc0ff";
+    x.fillRect((10 - f * 4 + 12) % 12, 6, 4, 1); x.fillRect((2 + f * 4) % 12, 13, 4, 1);
+    x.fillStyle = "#dceeff"; x.fillRect((5 + f * 3) % 14, 8, 2, 1);
+    return c;
+  });
+  // base plaza stone slabs (beveled)
+  tiles[T.BASE] = [0, 1].map(v => {
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#a6adc0"; x.fillRect(0, 0, 16, 16);
+    x.fillStyle = "#7c8398";
+    x.fillRect(0, 7, 16, 1); x.fillRect(0, 15, 16, 1);
+    x.fillRect(7 + v * 4 - 4, 0, 1, 8); x.fillRect(3 + v * 4, 8, 1, 8);
+    x.fillStyle = "#c8cede";
+    x.fillRect(0, 0, 16, 1); x.fillRect(0, 8, 16, 1);
+    x.fillStyle = "#69708a";
+    x.fillRect(0, 6, 16, 1); x.fillRect(0, 14, 16, 1);
+    if (v) { x.fillStyle = "#8f96aa"; x.fillRect(10, 3, 3, 1); x.fillRect(2, 11, 3, 1); }
+    return c;
+  });
+  // bridge planks
+  tiles[T.BRIDGE] = [(() => {
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#996b3d"; x.fillRect(0, 0, 16, 16);
+    x.fillStyle = "#7a5028"; for (let i = 0; i < 4; i++) x.fillRect(0, i * 4 + 3, 16, 1);
+    x.fillStyle = "#b98a55"; for (let i = 0; i < 4; i++) x.fillRect(0, i * 4, 16, 1);
+    x.fillStyle = "#5b3a1a"; x.fillRect(0, 0, 2, 16); x.fillRect(14, 0, 2, 16);
+    x.fillStyle = "#d9ad72"; x.fillRect(4, 1, 2, 1); x.fillRect(9, 9, 2, 1);
+    return c;
+  })()];
+  // shallow scuttle ford (2 frames)
+  tiles[T.SHALLOW] = [0, 1].map(f => {
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#6fa2ea"; x.fillRect(0, 0, 16, 16);
+    x.fillStyle = "#d9b57a";
+    x.fillRect(2, 3, 3, 2); x.fillRect(9, 6, 3, 2); x.fillRect(4, 11, 3, 2); x.fillRect(11, 12, 3, 2);
+    x.fillStyle = "#c19a5e";
+    x.fillRect(3, 4, 2, 1); x.fillRect(10, 7, 2, 1);
+    x.fillStyle = "#b7d6ff"; x.fillRect(6 + f * 3, 1, 4, 1); x.fillRect(1 + f * 4, 8, 4, 1);
+    return c;
+  });
+}
+
+// ------------------------------------------------ sprites
+const S = {};
+
+// character pixel maps — h hair, i hair shade, s skin, t skin shade,
+// e eye, b shirt, c shirt shade, w accent, p pants, d boots, k hand
+const CH_DOWN = [
+  "................",
+  ".....hhhhhh.....",
+  "....hhhhhhhh....",
+  "...hhhhhhhhhh...",
+  "...iihhhhhhii...",
+  "....ssssssss....",
+  "....sesssses....",
+  "....ssssssss....",
+  ".....tsssst.....",
+  "....bbbbbbbb....",
+  "...bbwbbbbwbb...",
+  "...kbbbbbbbbk...",
+  "....cccccccc....",
+  "....pppppppp....",
+  "....dd....dd....",
+  "....dd....dd....",
+];
+const CH_UP = [
+  "................",
+  ".....hhhhhh.....",
+  "....hhhhhhhh....",
+  "...hhhhhhhhhh...",
+  "...hhhhhhhhhh...",
+  "....hhhhhhhh....",
+  "....ihhhhhhi....",
+  ".....iiiiii.....",
+  ".....tsssst.....",
+  "....bbbbbbbb....",
+  "...bbbbbbbbbb...",
+  "...kbbbbbbbbk...",
+  "....cccccccc....",
+  "....pppppppp....",
+  "....dd....dd....",
+  "....dd....dd....",
+];
+const CH_SIDE = [
+  "................",
+  ".....hhhhhh.....",
+  "....hhhhhhhh....",
+  "....hhhhhhhh....",
+  "....ihhhhhhh....",
+  "....hhssssss....",
+  "....hhsssse.....",
+  "....hhssssss....",
+  ".....tsssst.....",
+  "....bbbbbbbb....",
+  "....bbbbbwbb....",
+  "....bbbbbbbk....",
+  "....cccccccc....",
+  "....pppppppp....",
+  "....dd....dd....",
+  "....dd....dd....",
+];
+const LEGS_B = [".....dd..dd.....", "....dd....dd...."];
+
+function buildChampSet(shirt, shirtShade, hair, hairShade, leader) {
+  const pal = {
+    h: hair, i: hairShade, s: "#f2c99a", t: "#d59f70", e: "#1c1830",
+    b: shirt, c: shirtShade, w: "#f2f2f2", p: "#333a56", d: "#2b2320", k: "#f2c99a",
+  };
+  const mk = (rows, legsSwap) => {
+    const [c, x] = mkc(16, 16);
+    const rr = rows.slice();
+    if (legsSwap) { rr[14] = LEGS_B[0]; rr[15] = LEGS_B[1]; }
+    for (let r = 0; r < 16; r++) for (let i = 0; i < 16; i++) {
+      const k = rr[r][i]; if (k !== "." && pal[k]) { x.fillStyle = pal[k]; x.fillRect(i, r, 1, 1); }
+    }
+    if (leader) {
+      x.fillStyle = "#f6cf2e";
+      x.fillRect(5, 0, 1, 2); x.fillRect(7, 0, 2, 2); x.fillRect(10, 0, 1, 2); x.fillRect(5, 1, 6, 1);
+      x.fillStyle = "#fff0a0"; x.fillRect(7, 0, 1, 1);
+    }
+    return outline(c);
+  };
+  return {
+    down: [mk(CH_DOWN, 0), mk(CH_DOWN, 1)],
+    up:   [mk(CH_UP, 0),   mk(CH_UP, 1)],
+    side: [mk(CH_SIDE, 0), mk(CH_SIDE, 1)],
+  };
+}
+
+function buildSprites() {
+  S.blue     = buildChampSet("#3565e8", "#2647a8", "#6b4a2a", "#503620");
+  S.blueLead = buildChampSet("#3565e8", "#2647a8", "#e8c860", "#c09a40", true);
+  S.red      = buildChampSet("#d8353f", "#a32531", "#3a2a22", "#281c16");
+  S.redLead  = buildChampSet("#d8353f", "#a32531", "#c04818", "#93340f", true);
+
+  // tower (16x26), per team + rubble
+  S.tower = {};
+  for (const [team, col, colHi] of [["blue", "#2858e8", "#6f9aff"], ["red", "#d81c30", "#ff7080"]]) {
+    const [c, x] = mkc(16, 26);
+    x.fillStyle = "#b4bacb"; x.fillRect(3, 5, 10, 20);
+    x.fillStyle = "#878ea3"; x.fillRect(3, 5, 2, 20);
+    x.fillStyle = "#dde2ee"; x.fillRect(11, 5, 2, 18);
+    x.fillStyle = "#79808f";
+    x.fillRect(3, 10, 10, 1); x.fillRect(3, 16, 10, 1); x.fillRect(3, 22, 10, 1);
+    x.fillStyle = "#b4bacb"; for (let i = 0; i < 4; i++) x.fillRect(2 + i * 4, 1, 2, 4);
+    x.fillStyle = "#dde2ee"; for (let i = 0; i < 4; i++) x.fillRect(2 + i * 4, 1, 2, 1);
+    x.fillStyle = "#23262f"; x.fillRect(6, 18, 4, 7);
+    x.fillStyle = "#4a4e5c"; x.fillRect(6, 18, 4, 1);
+    x.fillStyle = col; x.fillRect(5, 6, 6, 8);
+    x.fillStyle = colHi; x.fillRect(5, 6, 6, 1);
+    x.fillStyle = "#f2f2f2"; x.fillRect(7, 8, 2, 4);
+    S.tower[team] = outline(c);
+  }
+  {
+    const [c, x] = mkc(16, 26);
+    x.fillStyle = "#5d6372"; x.fillRect(2, 20, 12, 6);
+    x.fillStyle = "#7e8494"; x.fillRect(4, 17, 5, 4); x.fillRect(9, 19, 4, 3);
+    x.fillStyle = "#3f434f"; x.fillRect(6, 22, 3, 2); x.fillRect(11, 21, 2, 2);
+    x.fillStyle = "#a0a6b4"; x.fillRect(5, 18, 2, 1); x.fillRect(10, 19, 2, 1);
+    S.rubble = outline(c);
+  }
+
+  // nexus crystal (16x26) per team
+  S.nexus = {};
+  for (const [team, col, hi, lo] of [["blue", "#2b5cf0", "#8fb4ff", "#1c3aa8"], ["red", "#d42438", "#ff9aa4", "#8f1522"]]) {
+    const [c, x] = mkc(16, 26);
+    x.fillStyle = "#5d6372"; x.fillRect(3, 22, 10, 4);
+    x.fillStyle = "#7e8494"; x.fillRect(4, 21, 8, 2);
+    x.fillStyle = col;
+    x.fillRect(7, 2, 2, 2); x.fillRect(5, 4, 6, 3); x.fillRect(3, 7, 10, 6);
+    x.fillRect(5, 13, 6, 3); x.fillRect(7, 16, 2, 5);
+    x.fillStyle = hi; x.fillRect(6, 4, 2, 2); x.fillRect(4, 8, 2, 4); x.fillRect(7, 2, 1, 2);
+    x.fillStyle = lo; x.fillRect(10, 8, 2, 4); x.fillRect(9, 13, 2, 3);
+    S.nexus[team] = outline(c);
+  }
+
+  // pennant flag (cleared camp) per team
+  S.flag = {};
+  for (const [team, col, hi] of [["blue", "#2858e8", "#6f9aff"], ["red", "#d81c30", "#ff7080"]]) {
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#6b4a28"; x.fillRect(4, 2, 2, 13);
+    x.fillStyle = "#8a6236"; x.fillRect(4, 2, 1, 13);
+    x.fillStyle = col; x.fillRect(6, 2, 7, 3); x.fillRect(6, 5, 5, 2); x.fillRect(6, 7, 3, 1);
+    x.fillStyle = hi; x.fillRect(6, 2, 7, 1);
+    x.fillStyle = "#f6cf2e"; x.fillRect(3, 0, 4, 2);
+    S.flag[team] = outline(c);
+  }
+
+  // ---- camp monsters
+  S.mon = {};
+  { // GROMP
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#2e8433"; x.fillRect(3, 5, 10, 8); x.fillRect(2, 7, 12, 5);
+    x.fillStyle = "#4cb04c"; x.fillRect(4, 6, 8, 3);
+    x.fillStyle = "#77d477"; x.fillRect(5, 6, 4, 1);
+    x.fillStyle = "#1d5c22"; x.fillRect(2, 12, 3, 3); x.fillRect(11, 12, 3, 3); x.fillRect(4, 10, 2, 2); x.fillRect(10, 10, 2, 2);
+    x.fillStyle = "#f2f2f2"; x.fillRect(4, 3, 3, 3); x.fillRect(9, 3, 3, 3);
+    x.fillStyle = "#1c1830"; x.fillRect(5, 4, 2, 2); x.fillRect(10, 4, 2, 2);
+    S.mon.gromp = outline(c);
+  }
+  { // WOLF
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#7c8290"; x.fillRect(3, 5, 10, 8);
+    x.fillStyle = "#9aa0ae"; x.fillRect(4, 6, 8, 3);
+    x.fillStyle = "#585e6a"; x.fillRect(2, 2, 3, 4); x.fillRect(11, 2, 3, 4);
+    x.fillStyle = "#8b91a0"; x.fillRect(3, 3, 1, 2); x.fillRect(12, 3, 1, 2);
+    x.fillStyle = "#b3b9c6"; x.fillRect(5, 10, 6, 4);
+    x.fillStyle = "#ececf2"; x.fillRect(6, 12, 4, 2);
+    x.fillStyle = "#f6cf2e"; x.fillRect(4, 7, 2, 2); x.fillRect(10, 7, 2, 2);
+    x.fillStyle = "#1c1830"; x.fillRect(7, 13, 2, 1);
+    S.mon.wolves = outline(c);
+  }
+  { // RAPTOR
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#b02838"; x.fillRect(4, 5, 8, 8);
+    x.fillStyle = "#d84858"; x.fillRect(5, 6, 5, 4);
+    x.fillStyle = "#f07888"; x.fillRect(5, 6, 3, 1);
+    x.fillStyle = "#ef8f26"; x.fillRect(11, 7, 4, 2);
+    x.fillStyle = "#c9711a"; x.fillRect(12, 8, 3, 1);
+    x.fillStyle = "#1c1830"; x.fillRect(9, 6, 2, 2);
+    x.fillStyle = "#ef8f26"; x.fillRect(5, 13, 2, 3); x.fillRect(9, 13, 2, 3);
+    x.fillStyle = "#7a1a2a"; x.fillRect(4, 3, 2, 3); x.fillRect(7, 2, 2, 4);
+    S.mon.raptors = outline(c);
+  }
+  { // KRUG
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#8f6d43"; x.fillRect(2, 8, 12, 7);
+    x.fillStyle = "#6d5030"; x.fillRect(2, 13, 12, 2); x.fillRect(5, 10, 2, 2); x.fillRect(10, 11, 2, 2);
+    x.fillStyle = "#ad8a5e"; x.fillRect(4, 2, 8, 7);
+    x.fillStyle = "#cbab7c"; x.fillRect(5, 3, 4, 2);
+    x.fillStyle = "#f6f0d8"; x.fillRect(5, 5, 2, 2); x.fillRect(9, 5, 2, 2);
+    x.fillStyle = "#1c1830"; x.fillRect(6, 6, 1, 1); x.fillRect(10, 6, 1, 1);
+    S.mon.krugs = outline(c);
+  }
+  { // BLUE SENTINEL
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#2455c8"; x.fillRect(4, 2, 8, 12);
+    x.fillStyle = "#4a7cf0"; x.fillRect(5, 3, 4, 5);
+    x.fillStyle = "#7ea6ff"; x.fillRect(5, 3, 2, 2);
+    x.fillStyle = "#1a3c96"; x.fillRect(2, 5, 3, 7); x.fillRect(11, 5, 3, 7); x.fillRect(3, 13, 4, 3); x.fillRect(9, 13, 4, 3);
+    x.fillStyle = "#9fe2ff"; x.fillRect(5, 5, 2, 2); x.fillRect(9, 5, 2, 2);
+    S.mon.bluebuff = outline(c);
+  }
+  { // RED BRAMBLEBACK
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#b52a18"; x.fillRect(4, 2, 8, 12);
+    x.fillStyle = "#dd4c30"; x.fillRect(5, 3, 4, 5);
+    x.fillStyle = "#f27e58"; x.fillRect(5, 3, 2, 2);
+    x.fillStyle = "#851a08"; x.fillRect(2, 5, 3, 7); x.fillRect(11, 5, 3, 7); x.fillRect(3, 13, 4, 3); x.fillRect(9, 13, 4, 3);
+    x.fillStyle = "#fac428"; x.fillRect(5, 5, 2, 2); x.fillRect(9, 5, 2, 2);
+    x.fillStyle = "#ee7030"; x.fillRect(6, 0, 2, 3); x.fillRect(9, 1, 2, 2);
+    S.mon.redbuff = outline(c);
+  }
+  { // SCUTTLE
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#1a8f7c"; x.fillRect(3, 6, 10, 6);
+    x.fillStyle = "#2cc2a2"; x.fillRect(4, 7, 8, 3);
+    x.fillStyle = "#67e0c6"; x.fillRect(5, 7, 4, 1);
+    x.fillStyle = "#0f6456";
+    x.fillRect(1, 5, 2, 2); x.fillRect(13, 5, 2, 2); x.fillRect(1, 10, 2, 2); x.fillRect(13, 10, 2, 2);
+    x.fillStyle = "#f2f2f2"; x.fillRect(6, 4, 4, 4);
+    x.fillStyle = "#1c1830"; x.fillRect(7, 5, 2, 2);
+    S.mon.scuttle = outline(c);
+  }
+  { // RIFT HERALD
+    const [c, x] = mkc(16, 16);
+    x.fillStyle = "#5a2a80"; x.fillRect(3, 4, 10, 9);
+    x.fillStyle = "#7c46ac"; x.fillRect(4, 5, 8, 5);
+    x.fillStyle = "#a678d8"; x.fillRect(5, 5, 4, 2);
+    x.fillStyle = "#3c1a58"; x.fillRect(1, 7, 2, 4); x.fillRect(13, 7, 2, 4); x.fillRect(4, 13, 3, 2); x.fillRect(9, 13, 3, 2);
+    x.fillStyle = "#4be0c8"; x.fillRect(6, 7, 4, 3);
+    x.fillStyle = "#1c1830"; x.fillRect(7, 8, 2, 1);
+    x.fillStyle = "#a678d8"; x.fillRect(5, 1, 2, 3); x.fillRect(9, 1, 2, 3);
+    S.mon.herald = outline(c);
+  }
+  { // DRAGON (24x24)
+    const [c, x] = mkc(24, 24);
+    x.fillStyle = "#7c1c1c"; x.fillRect(2, 8, 8, 10); x.fillRect(14, 8, 8, 10);
+    x.fillStyle = "#a13030"; x.fillRect(3, 9, 3, 7); x.fillRect(18, 9, 3, 7);
+    x.fillStyle = "#cd4d1c"; x.fillRect(7, 4, 10, 14);
+    x.fillStyle = "#ef7a35"; x.fillRect(9, 6, 6, 8);
+    x.fillStyle = "#ffb066"; x.fillRect(9, 6, 3, 2);
+    x.fillStyle = "#fad02a"; x.fillRect(9, 7, 2, 2); x.fillRect(13, 7, 2, 2);
+    x.fillStyle = "#f6f0d8"; x.fillRect(9, 12, 2, 2); x.fillRect(13, 12, 2, 2);
+    x.fillStyle = "#ef7a35"; x.fillRect(5, 0, 3, 5); x.fillRect(16, 0, 3, 5);
+    x.fillStyle = "#cd4d1c"; x.fillRect(9, 18, 3, 4); x.fillRect(13, 18, 3, 4);
+    S.mon.dragon = outline(c);
+  }
+  { // BARON (24x24)
+    const [c, x] = mkc(24, 24);
+    x.fillStyle = "#5c2280"; x.fillRect(7, 2, 10, 20);
+    x.fillStyle = "#8446b4"; x.fillRect(9, 4, 6, 14);
+    x.fillStyle = "#b072e0"; x.fillRect(9, 4, 3, 3);
+    x.fillStyle = "#d8a2f8"; x.fillRect(9, 6, 2, 2); x.fillRect(13, 6, 2, 2); x.fillRect(11, 3, 2, 2);
+    x.fillStyle = "#1c1830"; x.fillRect(9, 11, 6, 4);
+    x.fillStyle = "#f2f2f2";
+    x.fillRect(9, 11, 1, 2); x.fillRect(11, 11, 1, 2); x.fillRect(13, 11, 1, 2);
+    x.fillRect(10, 13, 1, 2); x.fillRect(12, 13, 1, 2); x.fillRect(14, 13, 1, 2);
+    x.fillStyle = "#5c2280";
+    x.fillRect(3, 8, 4, 3); x.fillRect(17, 8, 4, 3); x.fillRect(3, 14, 4, 3); x.fillRect(17, 14, 4, 3);
+    x.fillStyle = "#8446b4"; x.fillRect(3, 8, 4, 1); x.fillRect(17, 8, 4, 1);
+    S.mon.baron = outline(c);
+  }
+}
+
+function drawShadow(sx, sy, w) {
+  g.fillStyle = "rgba(10,10,30,0.28)";
+  g.fillRect(sx + (TS - w) / 2 + 2, sy + TS - 8, w - 4, 5);
+  g.fillRect(sx + (TS - w) / 2, sy + TS - 7, w, 3);
+}
+function drawShadowAt(sx, sy, w) {
+  g.fillStyle = "rgba(10,10,30,0.3)"; g.fillRect(sx + 4, sy, w - 8, 4); g.fillRect(sx + 8, sy + 1, w - 16, 6);
+}
+
+// ------------------------------------------------ map generation
+const grid = new Array(MW * MH).fill(T.CORN);
+const tileAt = (x, y) => (x < 0 || y < 0 || x >= MW || y >= MH) ? T.CORN : grid[y * MW + x];
+function setTile(x, y, t) { if (x >= 1 && y >= 1 && x < MW - 1 && y < MH - 1) grid[y * MW + x] = t; }
+function dig(x, y, w, h, t) { t = (t === undefined) ? T.DIRT : t; for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) setTile(x + i, y + j, t); }
+function digM(x, y, w, h, t) { dig(x, y, w, h, t); dig(MW - x - w, MH - y - h, w, h, t); }
+
+function buildMap() {
+  digM(2, 37, 9, 9, T.BASE);                       // bases
+  digM(3, 5, 3, 33);                               // top lane (mirror: bot east)
+  digM(5, 3, 33, 3);                               // top lane north (mirror: bot south)
+  for (let i = 0; i <= 27; i++) dig(9 + i, 36 - i, 3, 3);   // mid diagonal
+  digM(13, 9, 6, 5);                               // Baron pit (mirror: Dragon)
+  digM(5, 11, 9, 2);                               // pit entrances
+  digM(6, 14, 3, 3);  digM(4, 15, 3, 2);           // Gromp
+  digM(8, 20, 3, 3);  digM(4, 21, 5, 2);           // Blue buff
+  digM(13, 25, 3, 3); digM(13, 27, 2, 8);          // Wolves -> mid
+  digM(21, 28, 3, 3); digM(21, 25, 2, 4);          // Raptors -> mid
+  digM(26, 35, 3, 3); digM(26, 37, 2, 6);          // Red buff -> bot lane
+  digM(32, 39, 3, 3); digM(32, 41, 2, 2);          // Krugs -> bot lane
+  digM(15, 15, 5, 5);                              // scuttle ford banks
+  digM(9, 18, 2, 3); digM(10, 18, 6, 2);           // approach from buff camps
+  dig(38, 40, 2, 3);                               // hidden Herald nook (off bot lane)
+  // the river (NW -> SE diagonal, symmetric under the 180-degree mirror)
+  for (let i = 0; i <= 21; i++) dig(12 + i, 12 + i, 3, 3, T.WATER);
+  for (let y = 20; y <= 28; y++) for (let x = 23; x <= 25; x++)
+    if (tileAt(x, y) === T.WATER) setTile(x, y, T.BRIDGE);
+  for (const [bx, by] of [[15, 15], [28, 28]])
+    for (let y = by; y < by + 5; y++) for (let x = bx; x < bx + 5; x++)
+      if (tileAt(x, y) === T.WATER) setTile(x, y, T.SHALLOW);
+}
+
+// ------------------------------------------------ entities
+const mirror = (x, y) => ({ x: MW - 1 - x, y: MH - 1 - y });
+
+const camps = [];
+function addCampPair(type, name, x, y, item, gold) {
+  const m = mirror(x, y);
+  camps.push({ type, name, x, y, side: "blue", item, gold, cleared: false, clearedBy: null });
+  camps.push({ type, name, x: m.x, y: m.y, side: "red", item, gold, cleared: false, clearedBy: null });
+}
+function buildEntities() {
+  const G = CONFIG.GOLD;
+  addCampPair("puzzle", "GROMP", 7, 15, "HEALTH POTION", G.puzzle);
+  addCampPair("puzzle", "MURK WOLVES", 14, 26, "LONG SWORD", G.puzzle);
+  addCampPair("puzzle", "RAPTORS", 22, 29, "BOOTS OF SPEED", G.puzzle);
+  addCampPair("puzzle", "ANCIENT KRUGS", 33, 40, "CLOTH ARMOR", G.puzzle);
+  addCampPair("buff", "BLUE SENTINEL", 9, 21, "SAPPHIRE CRYSTAL", G.buff);
+  addCampPair("buff", "RED BRAMBLEBACK", 27, 36, "RUBY CRYSTAL", G.buff);
+  camps.push({ type: "scuttle", name: "RIFT SCUTTLER", x: 17, y: 17, side: "shared", item: "WARD TOTEM", gold: G.scuttle, cleared: false, clearedBy: null });
+  camps.push({ type: "scuttle", name: "RIFT SCUTTLER", x: 30, y: 30, side: "shared", item: "WARD TOTEM", gold: G.scuttle, cleared: false, clearedBy: null });
+  // the hidden Rift Herald — off the minimap, revealed when you get close
+  camps.push({ type: "herald", name: "RIFT HERALD", x: 38, y: 40, side: "shared", item: "EYE OF THE HERALD", gold: G.herald, cleared: false, clearedBy: null, hidden: true });
+}
+const pits = [
+  { id: "baron", name: "BARON NASHOR", x: 15, y: 11, rx0: 13, ry0: 9, rx1: 18, ry1: 13, done: false, wonBy: null },
+  { id: "dragon", name: "DRAGON", x: 32, y: 36, rx0: 29, ry0: 34, rx1: 34, ry1: 38, done: false, wonBy: null },
+];
+const towers = [
+  { x: 4, y: 20, team: "blue", dead: false }, { x: 15, y: 32, team: "blue", dead: false }, { x: 28, y: 43, team: "blue", dead: false },
+  { x: 43, y: 27, team: "red", dead: false }, { x: 32, y: 15, team: "red", dead: false }, { x: 19, y: 4, team: "red", dead: false },
+];
+const nexuses = [
+  { x: 4, y: 41, team: "blue", dead: false },
+  { x: 43, y: 6, team: "red", dead: false },
+];
+function campAt(x, y) { return camps.find(c => c.x === x && c.y === y); }
+function towerAt(x, y) { return towers.find(t => t.x === x && t.y === y); }
+function nexusAt(x, y) { return nexuses.find(n => n.x === x && n.y === y); }
+function monsterAt(x, y) { return pits.find(p => p.x === x && p.y === y); }
+function campSpriteKey(c) {
+  return c.type === "buff" ? (c.name.startsWith("BLUE") ? "bluebuff" : "redbuff")
+    : c.type === "scuttle" ? "scuttle"
+    : c.type === "herald" ? "herald"
+    : c.name === "GROMP" ? "gromp" : c.name === "MURK WOLVES" ? "wolves"
+    : c.name === "RAPTORS" ? "raptors" : "krugs";
+}
+function isSolidCell(x, y) {
+  const tw = towerAt(x, y); if (tw && !tw.dead) return true;
+  const nx = nexusAt(x, y); if (nx && !nx.dead) return true;
+  const c = campAt(x, y); if (c && !c.cleared) return true;
+  if (monsterAt(x, y)) return true;
+  return false;
+}
+const walkableCell = (x, y) => WALKABLE[tileAt(x, y)] && !isSolidCell(x, y);
+
+// ------------------------------------------------ game state
+const game = {
+  mode: "title",            // title | play | dialog | challenge | victory | defeat
+  gold: 0, enemyGold: 0, goldEarned: 0, campsCleared: 0,
+  towersDown: 0, enemyTowersDown: 0,
+  items: [], startTime: 0, elapsed: 0,
+  shake: 0, dialog: null, activeChallenge: null,
+  minimap: true, waterFrame: 0, waterT: 0, anim: 0,
+  enemyFightPit: null,
+  toasts: [],
+  fanfared: false,
+};
+window.game = game;
+window.rift = { CONFIG, camps: null, towers, nexuses, pits, party: null, enemy: null };
+
+function toast(msg) { game.toasts.push({ msg, t: 3.5 }); }
+
+// party: cells[0] = head (Ludwig). Followers retrace the head's path.
+const party = { cells: [], from: [], t: 1, facing: "right" };
+function resetParty() {
+  party.cells = [{ x: 9, y: 41 }, { x: 8, y: 41 }, { x: 7, y: 41 }, { x: 6, y: 41 }, { x: 5, y: 41 }];
+  party.from = party.cells.map(c => ({ x: c.x, y: c.y }));
+  party.t = 1; party.facing = "right";
+}
+
+/* ------------------------------------------------ TEAM TYLER1 AI
+   The enemy team runs their own route: clear their six jungle camps
+   + their scuttle (slowly — CONFIG.ENEMY), banking gold as they go,
+   then march on YOUR towers and finally your Nexus. They pay the
+   same tower/nexus costs you do, so they can only finish the job
+   with team-fight gold — hold the pits and they stall out. */
+const enemy = { cells: [], from: [], t: 1, facing: "down", plan: [], idx: 0, path: null, dwell: 0, need: 0, active: false };
+function resetEnemy() {
+  enemy.cells = [{ x: 38, y: 6 }, { x: 39, y: 6 }, { x: 40, y: 6 }, { x: 41, y: 6 }, { x: 42, y: 6 }];
+  enemy.from = enemy.cells.map(c => ({ x: c.x, y: c.y }));
+  enemy.t = 1; enemy.facing = "down"; enemy.idx = 0; enemy.path = null; enemy.dwell = 0; enemy.active = false;
+  const rc = (x, y) => camps.find(c => c.x === x && c.y === y);
+  enemy.plan = [
+    { kind: "camp", obj: rc(14, 7) },     // their Krugs
+    { kind: "camp", obj: rc(20, 11) },    // their Red Brambleback
+    { kind: "camp", obj: rc(25, 18) },    // their Raptors
+    { kind: "camp", obj: rc(30, 30) },    // river scuttle (SE)
+    { kind: "camp", obj: rc(33, 21) },    // their Murk Wolves
+    { kind: "camp", obj: rc(38, 26) },    // their Blue Sentinel
+    { kind: "camp", obj: rc(40, 32) },    // their Gromp
+    { kind: "tower", obj: towers.find(t => t.team === "blue" && t.x === 28) },
+    { kind: "tower", obj: towers.find(t => t.team === "blue" && t.x === 15) },
+    { kind: "tower", obj: towers.find(t => t.team === "blue" && t.x === 4) },
+    { kind: "nexus", obj: nexuses.find(n => n.team === "blue") },
+  ].filter(s => s.obj);
+}
+
+// BFS to any walkable tile adjacent to (tx,ty)
+function findPathAdj(sx, sy, tx, ty) {
+  const key = (x, y) => x + y * MW;
+  const goals = new Set();
+  if (walkableCell(tx, ty)) goals.add(key(tx, ty));
+  for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]])
+    if (walkableCell(tx + dx, ty + dy)) goals.add(key(tx + dx, ty + dy));
+  if (!goals.size) return null;
+  const prev = new Map(); prev.set(key(sx, sy), -1);
+  const q = [[sx, sy]];
+  let found = -1;
+  if (goals.has(key(sx, sy))) found = key(sx, sy);
+  while (q.length && found < 0) {
+    const [x, y] = q.shift();
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy, k = key(nx, ny);
+      if (prev.has(k) || !walkableCell(nx, ny)) continue;
+      prev.set(k, key(x, y)); q.push([nx, ny]);
+      if (goals.has(k)) { found = k; break; }
+    }
+  }
+  if (found < 0) return null;
+  const path = [];
+  let k = found;
+  while (k !== key(sx, sy) && k !== -1) { path.unshift({ x: k % MW, y: (k / MW) | 0 }); k = prev.get(k); }
+  return path;
+}
+
+function enemyStep(nx, ny) {
+  const h = enemy.cells[0];
+  enemy.facing = nx < h.x ? "left" : nx > h.x ? "right" : ny < h.y ? "up" : "down";
+  for (let i = 0; i < 5; i++) enemy.from[i] = { x: enemy.cells[i].x, y: enemy.cells[i].y };
+  for (let i = 4; i > 0; i--) enemy.cells[i] = { x: enemy.cells[i - 1].x, y: enemy.cells[i - 1].y };
+  enemy.cells[0] = { x: nx, y: ny };
+  enemy.t = 0;
+}
+
+function enemyUpdate(dt) {
+  if (!enemy.active || game.enemyFightPit) return;
+  const E = CONFIG.ENEMY;
+  if (enemy.t < 1) { enemy.t = Math.min(1, enemy.t + dt * 1000 / E.MOVE_MS); return; }
+  const step = enemy.plan[enemy.idx];
+  if (!step) return;                                   // out of plan: they idle
+  const obj = step.obj;
+  if ((step.kind === "camp" && obj.cleared) || (step.kind !== "camp" && obj.dead)) {
+    enemy.idx++; enemy.path = null; enemy.dwell = 0; return;
+  }
+  const h = enemy.cells[0];
+  const adjacent = Math.abs(h.x - obj.x) + Math.abs(h.y - obj.y) === 1;
+  if (adjacent) {
+    // gold gates: they pay full price, same as you
+    if (step.kind === "tower" && game.enemyGold < CONFIG.TOWER_COST) { enemy.dwell = 0; return; }
+    if (step.kind === "nexus" && (game.enemyTowersDown < 3 || game.enemyGold < CONFIG.NEXUS_COST)) { enemy.dwell = 0; return; }
+    enemy.need = step.kind === "camp" ? E.CAMP_SECS : E.TOWER_SECS;
+    enemy.dwell += dt;
+    if (enemy.dwell < enemy.need) return;
+    enemy.dwell = 0; enemy.path = null; enemy.idx++;
+    if (step.kind === "camp") {
+      obj.cleared = true; obj.clearedBy = "red";
+      game.enemyGold += obj.gold;
+      toast(CONFIG.TEAM_RED.roster[0].toUpperCase() + " CLEARED " + (obj.side === "shared" ? "A " + obj.name : "THEIR " + obj.name));
+    } else if (step.kind === "tower") {
+      game.enemyGold -= CONFIG.TOWER_COST;
+      obj.dead = true; game.enemyTowersDown++;
+      game.shake = 12; Snd.crumble();
+      toast(CONFIG.TEAM_RED.name + " DESTROYED YOUR TOWER! (" + game.enemyTowersDown + "/3)");
+    } else {
+      game.enemyGold -= CONFIG.NEXUS_COST;
+      obj.dead = true; game.shake = 24; Snd.crumble();
+      game.elapsed = performance.now() - game.startTime;
+      setTimeout(() => { game.mode = "defeat"; }, 600);
+    }
+    return;
+  }
+  if (!enemy.path || !enemy.path.length) {
+    enemy.path = findPathAdj(h.x, h.y, obj.x, obj.y);
+    if (!enemy.path) { enemy.idx++; return; }           // unreachable: skip it
+  }
+  const nxt = enemy.path.shift();
+  if (!walkableCell(nxt.x, nxt.y)) { enemy.path = null; return; }
+  enemyStep(nxt.x, nxt.y);
+}
+
+// ------------------------------------------------ dialogs
+function say(pages, opts) {
+  opts = opts || {};
+  const arr = Array.isArray(pages) ? pages : [pages];
+  game.dialog = { pages: arr, page: 0, choices: opts.choices || null, sel: 0, onDone: opts.onDone || null };
+  game.mode = "dialog";
+  held = {};
+  Snd.blip();
+}
+function closeDialog(choice) {
+  const d = game.dialog; game.dialog = null;
+  game.mode = "play"; held = {};
+  if (d && d.onDone) d.onDone(choice === undefined ? null : choice);
+}
+
+/* ================================================================
+   MINIGAMES + CHALLENGE REGISTRY
+   ----------------------------------------------------------------
+   GAMES holds the actual minigames; CONFIG.CHALLENGE_MAP decides
+   which one runs at which camp type. Contract for a game:
+
+     GAMES[key] = {
+       desc: fn(target) -> string,   // challenge description
+       run:  fn(target, done)        // the minigame
+     }
+
+   run(target, done):
+     - target = the camp object (or pit object for dragon/baron).
+     - Take over the screen by setting game.activeChallenge to
+       { update(dt), draw(), onKey(key) }. The engine calls these
+       every frame / keypress while mode === "challenge". Games may
+       also read the shared `held` key map for smooth movement.
+     - Call done({ success: true|false }) EXACTLY ONCE. Never touch
+       gold/items/camp state — the engine pays out, marks the camp,
+       and plays the sounds.
+
+   To add a new minigame: add a GAMES entry, point CHALLENGE_MAP
+   at it. Nothing else in the engine changes.
+   ================================================================ */
+
+function arenaBox(title, sub) {
+  dimScreen(0.55);
+  windowBox(84, 76, 600, 380);
+  textCSh(title, 384, 96, 2, "#f6cf2e");
+  if (sub) textC(sub, 384, 120, 1, "#c3ccf8");
+}
+const ARENA = { x: 108, y: 140, w: 552, h: 280 };
+
+// ---- NIDALEE SPEAR THROW
+function spearThrow(camp, done) {
+  const C = CONFIG.SPEAR, A = ARENA;
+  const mon = { x: A.x + A.w / 2, y: A.y + 44, vx: C.monsterSpeed, w: 44, hurt: 0 };
+  const px = { x: A.x + A.w / 2 };
+  let spear = null, throwsLeft = C.throws, hits = 0, endT = 0, result = null;
+  const sprite = S.mon[campSpriteKey(camp)];
+  game.activeChallenge = {
+    update(dt) {
+      if (result !== null) { endT += dt; if (endT > 1) { game.activeChallenge = null; done({ success: result }); } return; }
+      mon.x += mon.vx * dt * (0.75 + 0.5 * Math.abs(Math.sin(game.anim * 1.7)));
+      if (mon.x < A.x + 30) { mon.x = A.x + 30; mon.vx = Math.abs(mon.vx); }
+      if (mon.x > A.x + A.w - 30) { mon.x = A.x + A.w - 30; mon.vx = -Math.abs(mon.vx); }
+      if (mon.hurt > 0) mon.hurt -= dt;
+      const spd = 300 * dt;
+      if (held.ArrowLeft || held.a) px.x = Math.max(A.x + 20, px.x - spd);
+      if (held.ArrowRight || held.d) px.x = Math.min(A.x + A.w - 20, px.x + spd);
+      if (spear) {
+        spear.y -= C.spearSpeed * dt;
+        if (Math.abs(spear.x - mon.x) < mon.w / 2 + 10 && spear.y < mon.y + 26 && spear.y > mon.y - 22) {
+          hits++; mon.hurt = 0.3; mon.vx *= -1.15; spear = null; Snd.hit();
+        } else if (spear && spear.y < A.y + 6) { spear = null; Snd.miss(); }
+      }
+      if (result === null && hits >= C.hitsNeeded) result = true;
+      else if (result === null && !spear && throwsLeft === 0) result = false;
+    },
+    draw() {
+      arenaBox("SPEAR THROW - " + camp.name, "ARROWS AIM - [SPACE] THROW - HIT IT " + C.hitsNeeded + " TIMES");
+      const A2 = ARENA;
+      g.fillStyle = "#123a11"; g.fillRect(A2.x, A2.y, A2.w, A2.h);
+      g.fillStyle = "#0c290c"; g.fillRect(A2.x, A2.y + A2.h - 30, A2.w, 30);
+      g.fillStyle = "#1d5c1d"; for (let i = 0; i < 14; i++) g.fillRect(A2.x + i * 40 + 8, A2.y + 4, 3, A2.h - 8);
+      if (!(mon.hurt > 0 && Math.floor(game.anim * 20) % 2)) {
+        drawShadowAt(mon.x - 24, mon.y + 24, 44);
+        g.drawImage(sprite, mon.x - 27, mon.y - 20 + Math.sin(game.anim * 6) * 3, 54, 54);
+      }
+      for (let i = 0; i < C.hitsNeeded; i++) {
+        g.fillStyle = i < hits ? "#3a3a52" : "#e8465a";
+        g.fillRect(mon.x - C.hitsNeeded * 7 + i * 14, mon.y - 36, 10, 10);
+      }
+      const py = A2.y + A2.h - 46;
+      drawShadowAt(px.x - 18, py + 38, 36);
+      g.drawImage(S.blueLead.up[Math.floor(game.anim * 6) % 2], px.x - 20, py - 2, 40, 40);
+      if (spear) {
+        g.fillStyle = "#e8d8a0"; g.fillRect(spear.x - 2, spear.y, 4, 26);
+        g.fillStyle = "#f6cf2e"; g.fillRect(spear.x - 4, spear.y - 8, 8, 10);
+      }
+      for (let i = 0; i < throwsLeft; i++) {
+        g.fillStyle = "#e8d8a0"; g.fillRect(A2.x + 12 + i * 12, A2.y + A2.h - 24, 4, 18);
+      }
+      if (result !== null) {
+        dimScreen(0.3);
+        textCSh(result ? "CLEAN HIT! CLEARED!" : "OUT OF SPEARS...", 384, A2.y + A2.h / 2 - 8, 3, result ? "#7ef87e" : "#ff8890");
+      }
+    },
+    onKey(k) {
+      if (result !== null) return;
+      if (k === " " && !spear && throwsLeft > 0) {
+        spear = { x: px.x, y: ARENA.y + ARENA.h - 54 }; throwsLeft--; Snd.throwSnd();
+      }
+      if (k === "Escape") result = false;
+    },
+  };
+  game.activeChallenge.dbg = { mon, px, get spear() { return spear; }, get hits() { return hits; }, get result() { return result; } };
+  game.mode = "challenge";
+}
+
+// ---- ITEM BUILD PUZZLE
+const RECIPES = [
+  { result: "INFINITY EDGE",      parts: ["B.F. SWORD", "PICKAXE"],                 decoys: ["RUBY CRYSTAL", "AMP TOME", "RECURVE BOW", "CHAIN VEST"] },
+  { result: "RABADON'S DEATHCAP", parts: ["NEEDLESSLY LARGE ROD", "BLASTING WAND"], decoys: ["B.F. SWORD", "CLOTH ARMOR", "DAGGER", "FAERIE CHARM"] },
+  { result: "TRINITY FORCE",      parts: ["SHEEN", "PHAGE"],                        decoys: ["ZEAL", "NULL MANTLE", "PICKAXE", "AMP TOME"] },
+  { result: "THORNMAIL",          parts: ["BRAMBLE VEST", "GIANT'S BELT"],          decoys: ["BLASTING WAND", "DAGGER", "B.F. SWORD", "SHEEN"] },
+];
+function itemBuild(camp, done) {
+  const R = RECIPES[Math.floor(Math.random() * RECIPES.length)];
+  const opts = [...R.parts, ...R.decoys].map(v => ({ v, picked: false }));
+  for (let i = opts.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [opts[i], opts[j]] = [opts[j], opts[i]]; }
+  let sel = 0, timeLeft = CONFIG.BUILD.seconds, result = null, endT = 0;
+  game.activeChallenge = {
+    update(dt) {
+      if (result !== null) { endT += dt; if (endT > 1.4) { game.activeChallenge = null; done({ success: result }); } return; }
+      timeLeft -= dt;
+      if (timeLeft <= 0) { result = false; Snd.deny(); }
+    },
+    draw() {
+      arenaBox("ITEM BUILD PUZZLE - " + camp.name, "ARROWS MOVE - [SPACE] PICK THE 2 COMPONENTS");
+      const A = ARENA;
+      textCSh("BUILD: " + R.result, 384, A.y + 6, 2, "#f6cf2e");
+      g.fillStyle = "#141c60"; g.fillRect(A.x + 40, A.y + 32, A.w - 80, 10);
+      g.fillStyle = timeLeft < 5 ? "#e8465a" : "#7ef87e";
+      g.fillRect(A.x + 40, A.y + 32, (A.w - 80) * clamp(timeLeft / CONFIG.BUILD.seconds, 0, 1), 10);
+      opts.forEach((o, i) => {
+        const col = i % 3, row = (i / 3) | 0;
+        const bx = A.x + 16 + col * 176, by = A.y + 58 + row * 78, bw = 164, bh = 62;
+        g.fillStyle = o.picked ? "#274ac0" : "#101a56"; g.fillRect(bx, by, bw, bh);
+        g.fillStyle = sel === i ? "#f6cf2e" : "#3c4a9c";
+        g.fillRect(bx, by, bw, 2); g.fillRect(bx, by + bh - 2, bw, 2); g.fillRect(bx, by, 2, bh); g.fillRect(bx + bw - 2, by, 2, bh);
+        const lines = wrapText(o.v, 13);
+        lines.forEach((ln, li) => textC(ln, bx + bw / 2, by + 14 + li * 14, 1, o.picked ? "#fff" : "#c3ccf8"));
+        if (o.picked) textC("PICKED", bx + bw / 2, by + bh - 13, 1, "#7ef87e");
+      });
+      textC(opts.filter(o => o.picked).length + "/2 COMPONENTS PICKED", 384, A.y + A.h - 18, 1, "#c3ccf8");
+      if (result !== null) {
+        dimScreen(0.35);
+        const msg = result ? "RECIPE COMPLETE!" : "WRONG! IT WAS " + R.parts.join(" + ");
+        textCSh(msg, 384, A.y + A.h / 2 - 10, 2, result ? "#7ef87e" : "#ff8890");
+      }
+    },
+    onKey(k) {
+      if (result !== null) return;
+      if (k === "ArrowRight" || k === "d") { sel = (sel + 1) % 6; Snd.blip(); }
+      if (k === "ArrowLeft" || k === "a") { sel = (sel + 5) % 6; Snd.blip(); }
+      if (k === "ArrowDown" || k === "s" || k === "ArrowUp" || k === "w") { sel = (sel + 3) % 6; Snd.blip(); }
+      if (k === "Escape") { result = false; return; }
+      if (k === " " || k === "Enter") {
+        const o = opts[sel];
+        if (o.picked) { o.picked = false; Snd.blip(); return; }
+        o.picked = true; Snd.confirm();
+        const picked = opts.filter(p => p.picked);
+        if (picked.length === 2) {
+          result = picked.every(p => R.parts.includes(p.v));
+          if (result) Snd.gold(); else Snd.deny();
+        }
+      }
+    },
+  };
+  game.activeChallenge.dbg = { parts: R.parts, opts, get sel() { return sel; }, get result() { return result; } };
+  game.mode = "challenge";
+}
+
+// ---- JHIN ULT TARGET CHALLENGE
+function jhinUlt(camp, done) {
+  const C = CONFIG.JHIN, A = ARENA;
+  const sprite = S.mon[campSpriteKey(camp)];
+  const targets = [];
+  for (let i = 0; i < 4; i++) targets.push({ x: A.x + 70 + i * ((A.w - 140) / 3) + rnd(-24, 24), y: A.y + 90 + rnd(-18, 34), alive: true, flash: 0 });
+  let shots = C.shots, kills = 0, result = null, endT = 0;
+  game.activeChallenge = {
+    update(dt) {
+      if (result !== null) { endT += dt; if (endT > 1) { game.activeChallenge = null; done({ success: result }); } return; }
+      targets.forEach(t => { if (t.flash > 0) t.flash -= dt; });
+      if (result === null && kills >= C.hitsNeeded) result = true;
+      else if (result === null && shots === 0) result = false;
+    },
+    draw() {
+      arenaBox("JHIN'S ULT - " + camp.name, "[SPACE] FIRE ON TARGET - " + C.shots + " SHOTS, HIT " + C.hitsNeeded);
+      const A2 = ARENA;
+      g.fillStyle = "#0e1030"; g.fillRect(A2.x, A2.y, A2.w, A2.h);
+      g.fillStyle = "#181c4a"; for (let i = 0; i < 5; i++) g.fillRect(A2.x, A2.y + 40 + i * 50, A2.w, 1);
+      targets.forEach(t => {
+        if (!t.alive) { g.fillStyle = "#3a3a52"; g.fillRect(t.x - 12, t.y + 10, 24, 6); return; }
+        const bob = Math.sin(game.anim * 4 + t.x) * 4;
+        drawShadowAt(t.x - 18, t.y + 24, 32);
+        g.drawImage(sprite, t.x - 20, t.y - 20 + bob, 40, 40);
+        if (t.flash > 0) { g.fillStyle = "rgba(255,255,255,0.7)"; g.fillRect(t.x - 20, t.y - 20, 40, 40); }
+      });
+      const cx = A2.x + A2.w / 2 + Math.sin(game.anim * (Math.PI * 2 / C.sweepSecs)) * (A2.w / 2 - 40);
+      const cy = A2.y + 98 + Math.sin(game.anim * 2.3) * 28;
+      const r = shots === 1 ? 26 : 16;
+      g.strokeStyle = shots === 1 ? "#f6cf2e" : "#ff5060"; g.lineWidth = 2;
+      g.strokeRect(cx - r, cy - r, r * 2, r * 2);
+      g.fillStyle = g.strokeStyle;
+      g.fillRect(cx - r - 6, cy - 1, 8, 2); g.fillRect(cx + r - 2, cy - 1, 8, 2);
+      g.fillRect(cx - 1, cy - r - 6, 2, 8); g.fillRect(cx - 1, cy + r - 2, 2, 8);
+      this._cx = cx; this._cy = cy; this._r = r;
+      for (let i = 0; i < shots; i++) { g.fillStyle = "#f6cf2e"; g.fillRect(A2.x + 14 + i * 14, A2.y + A2.h - 22, 8, 14); }
+      textC(kills + " HIT" + (kills === 1 ? "" : "S"), A2.x + A2.w - 64, A2.y + A2.h - 22, 1, "#c3ccf8");
+      if (result !== null) {
+        dimScreen(0.3);
+        textCSh(result ? "CURTAIN CALL!" : "THE PERFORMANCE FALTERS...", 384, A2.y + A2.h / 2, 3, result ? "#7ef87e" : "#ff8890");
+      }
+    },
+    onKey(k) {
+      if (result !== null) return;
+      if (k === "Escape") { result = false; return; }
+      if (k === " " && shots > 0) {
+        shots--;
+        const cx = this._cx || 0, cy = this._cy || 0, r = (this._r || 16) + 12;
+        let hit = false;
+        for (const t of targets) {
+          if (t.alive && Math.abs(t.x - cx) < r && Math.abs(t.y - cy) < r + 8) { t.alive = false; t.flash = 0.2; kills++; hit = true; break; }
+        }
+        if (hit) Snd.hit(); else Snd.miss();
+      }
+    },
+  };
+  game.activeChallenge.dbg = { targets, get shots() { return shots; }, get kills() { return kills; }, get result() { return result; } };
+  game.mode = "challenge";
+}
+
+// ---- shared SMITE duel (Dragon finale + Rift Herald)
+function makeSmite(hpMax, onEnd) {
+  const C = CONFIG.SMITE;
+  let hp = hpMax, drain = rnd(C.drainMin, C.drainMax), jitterT = 0, over = false;
+  return {
+    update(dt) {
+      if (over) return;
+      jitterT -= dt;
+      if (jitterT <= 0) { drain = rnd(C.drainMin, C.drainMax); jitterT = rnd(0.2, 0.6); }
+      hp -= drain * dt;
+      if (hp <= 0) { hp = 0; over = true; onEnd(false); }
+    },
+    draw(cx, cy) {
+      const w = 320;
+      g.fillStyle = "#141c60"; g.fillRect(cx - w / 2, cy - 20, w, 26);
+      const frac = clamp(hp / hpMax, 0, 1);
+      g.fillStyle = hp <= C.smiteDamage ? "#f6cf2e" : "#e8465a";
+      g.fillRect(cx - w / 2, cy - 20, w * frac, 26);
+      const sx = cx - w / 2 + w * (C.smiteDamage / hpMax);
+      g.fillStyle = "#f2f2f2"; g.fillRect(sx - 1, cy - 26, 2, 38);
+      textCSh("" + (hp | 0), cx, cy - 14, 2, "#fff");
+      textC("SMITE HITS FOR " + C.smiteDamage + " - [SPACE] INSIDE THE GOLD ZONE", cx, cy + 16, 1, "#8e9cf2");
+    },
+    smite() { if (!over) { over = true; onEnd(hp > 0 && hp <= C.smiteDamage); } },
+    get over() { return over; },
+    get hp() { return hp; },
+  };
+}
+
+// ---- DRAGON: SKILL-SHOT RELAY (one leg per creator, Smite finale)
+function skillshotRelay(pit, done) {
+  const C = CONFIG.RELAY;
+  const roster = CONFIG.TEAM_BLUE.roster;
+  const lanes = ["TOP LANE", "MID LANE", "BOT LANE", "SUPPORT"];
+  let leg = 0, marker = 0, dir = 1, zoneX = 0, zoneW = C.zoneWidths[0];
+  let timeLeft = C.seconds, result = null, endT = 0, smite = null, flash = 0, failWhy = "";
+  const BARW = 440;
+  const newZone = () => { zoneW = C.zoneWidths[Math.min(leg, 3)]; zoneX = rnd(30, BARW - zoneW - 30); };
+  newZone();
+  game.activeChallenge = {
+    update(dt) {
+      if (result !== null) { endT += dt; if (endT > 1.2) { game.activeChallenge = null; done({ success: result }); } return; }
+      timeLeft -= dt;
+      if (flash > 0) flash -= dt;
+      if (timeLeft <= 0) { result = false; failWhy = "TOO SLOW! TYLER1 STEALS IT!"; Snd.deny(); return; }
+      if (leg < 4) {
+        marker += dir * C.markerSpeed * (1 + leg * 0.18) * dt;
+        if (marker < 0) { marker = 0; dir = 1; }
+        if (marker > BARW) { marker = BARW; dir = -1; }
+      } else if (smite) smite.update(dt);
+    },
+    draw() {
+      arenaBox("DRAGON PIT - SKILL-SHOT RELAY", "EVERY LANE LANDS THEIR SHOT - JUNGLE FINISHES WITH SMITE");
+      const A = ARENA, cx = A.x + A.w / 2;
+      g.fillStyle = "#20124a"; g.fillRect(A.x, A.y, A.w, A.h);
+      g.drawImage(S.mon.dragon, cx - 39, A.y + 8, 78, 78);
+      for (let i = 0; i < 5; i++) {
+        g.fillStyle = i < leg ? "#7ef87e" : i === leg ? "#f6cf2e" : "#3c4a9c";
+        g.fillRect(cx - 5 * 18 + i * 18 + 4, A.y + 92, 12, 12);
+      }
+      g.fillStyle = "#141c60"; g.fillRect(A.x + 40, A.y + 114, A.w - 80, 8);
+      g.fillStyle = timeLeft < 6 ? "#e8465a" : "#7ef87e";
+      g.fillRect(A.x + 40, A.y + 114, (A.w - 80) * clamp(timeLeft / C.seconds, 0, 1), 8);
+      if (leg < 4) {
+        const who = roster[leg + 1] || roster[leg];
+        textCSh(who.toUpperCase() + " - " + lanes[leg] + " SKILL SHOT", cx, A.y + 138, 2, "#f6cf2e");
+        const bx = cx - BARW / 2, by = A.y + 174;
+        g.fillStyle = "#141c60"; g.fillRect(bx, by, BARW, 30);
+        g.fillStyle = flash > 0 ? "#7ef87e" : "#2c9648";
+        g.fillRect(bx + zoneX, by, zoneW, 30);
+        g.fillStyle = "#f2f2f2"; g.fillRect(bx + marker - 2, by - 6, 4, 42);
+        textC("[SPACE] IN THE GREEN ZONE", cx, by + 44, 1, "#8e9cf2");
+      } else if (smite) {
+        textCSh(roster[0].toUpperCase() + " - JUNGLE: SMITE THE DRAGON!", cx, A.y + 138, 2, "#f6cf2e");
+        smite.draw(cx, A.y + 206);
+      }
+      if (result !== null) {
+        dimScreen(0.35);
+        textCSh(result ? "DRAGON SLAIN!" : failWhy || "ENEMY SMITE! DRAGON STOLEN!", 384, A.y + A.h / 2, 3, result ? "#7ef87e" : "#ff8890");
+      }
+    },
+    onKey(k) {
+      if (result !== null || k !== " ") return;
+      if (leg < 4) {
+        if (marker >= zoneX && marker <= zoneX + zoneW) {
+          leg++; flash = 0.25; Snd.hit();
+          if (leg < 4) newZone();
+          else smite = makeSmite(CONFIG.SMITE.hp, ok => { result = ok; if (ok) Snd.smite(); else { failWhy = "ENEMY SMITE! DRAGON STOLEN!"; Snd.deny(); } });
+        } else Snd.miss();
+      } else if (smite && !smite.over) smite.smite();
+    },
+  };
+  game.activeChallenge.dbg = { get marker() { return marker; }, get zoneX() { return zoneX; }, get zoneW() { return zoneW; }, get leg() { return leg; }, get smite() { return smite; }, get result() { return result; } };
+  game.mode = "challenge";
+}
+
+// ---- BARON: MUNDO DODGEBALL (5v5 across the ward line)
+function mundoDodgeball(pit, done) {
+  const C = CONFIG.DODGE, A = ARENA;
+  let youX = A.x + A.w / 2, cool = 0, result = null, endT = 0;
+  let yourTeam = C.teamSize;
+  const foes = [];
+  for (let i = 0; i < C.teamSize; i++) foes.push({ x: A.x + 50 + i * ((A.w - 100) / (C.teamSize - 1)), vx: rnd(-60, 60), alive: true });
+  const balls = [];
+  let foeTimer = rnd(...C.enemyThrowEvery);
+  const YROW = A.y + A.h - 46, FROW = A.y + 44;
+  game.activeChallenge = {
+    update(dt) {
+      if (result !== null) { endT += dt; if (endT > 1.2) { game.activeChallenge = null; done({ success: result }); } return; }
+      cool -= dt;
+      const spd = 260 * dt;
+      if (held.ArrowLeft || held.a) youX = Math.max(A.x + 20, youX - spd);
+      if (held.ArrowRight || held.d) youX = Math.min(A.x + A.w - 20, youX + spd);
+      foes.forEach(f => {
+        if (!f.alive) return;
+        f.x += f.vx * dt;
+        if (f.x < A.x + 26) { f.x = A.x + 26; f.vx = Math.abs(f.vx); }
+        if (f.x > A.x + A.w - 26) { f.x = A.x + A.w - 26; f.vx = -Math.abs(f.vx); }
+        if (Math.random() < dt * 0.8) f.vx = rnd(-90, 90);
+      });
+      foeTimer -= dt;
+      if (foeTimer <= 0) {
+        const alive = foes.filter(f => f.alive);
+        if (alive.length) {
+          const f = alive[Math.floor(Math.random() * alive.length)];
+          balls.push({ x: f.x, y: FROW + 18, vy: rnd(220, 300), mine: false });
+          Snd.throwSnd();
+        }
+        foeTimer = rnd(...C.enemyThrowEvery) * (1 - 0.35 * (1 - yourTeam / C.teamSize));
+      }
+      for (let i = balls.length - 1; i >= 0; i--) {
+        const b = balls[i];
+        b.y += (b.mine ? -340 : b.vy) * dt;
+        if (b.mine && b.y <= FROW + 14) {
+          const f = foes.find(f2 => f2.alive && Math.abs(f2.x - b.x) < 26);
+          balls.splice(i, 1);
+          if (f) { f.alive = false; Snd.hit(); } else Snd.miss();
+          continue;
+        }
+        if (!b.mine && b.y >= YROW - 8) {
+          balls.splice(i, 1);
+          if (Math.abs(b.x - youX) < 24) { yourTeam--; game.shake = 8; Snd.deny(); }
+          continue;
+        }
+        if (b.y < A.y || b.y > A.y + A.h) balls.splice(i, 1);
+      }
+      if (result === null) {
+        if (!foes.some(f => f.alive)) { result = true; Snd.gold(); }
+        else if (yourTeam <= 0) { result = false; Snd.deny(); }
+      }
+    },
+    draw() {
+      arenaBox("BARON PIT - MUNDO DODGEBALL", "ARROWS DODGE - [SPACE] THROW - ELIMINATE ALL " + C.teamSize);
+      const A2 = ARENA;
+      g.fillStyle = "#28104a"; g.fillRect(A2.x, A2.y, A2.w, A2.h);
+      g.fillStyle = "#3a1a66"; g.fillRect(A2.x, A2.y + A2.h / 2 - 20, A2.w, 40);
+      for (let i = 0; i < 7; i++) {
+        const wx = A2.x + 30 + i * ((A2.w - 60) / 6);
+        g.fillStyle = "#2cc2a2"; g.fillRect(wx - 3, A2.y + A2.h / 2 - 8, 6, 12);
+        g.fillStyle = "#67e0c6"; g.fillRect(wx - 1, A2.y + A2.h / 2 - 12, 2, 5);
+      }
+      foes.forEach((f, i) => {
+        if (!f.alive) { g.fillStyle = "#3a3a52"; g.fillRect(f.x - 12, FROW + 22, 24, 5); return; }
+        drawShadowAt(f.x - 16, FROW + 28, 30);
+        g.drawImage((i === 0 ? S.redLead : S.red).down[Math.floor(game.anim * 5 + i) % 2], f.x - 17, FROW - 4, 34, 34);
+      });
+      drawShadowAt(youX - 18, YROW + 30, 34);
+      g.drawImage(S.blueLead.up[Math.floor(game.anim * 6) % 2], youX - 17, YROW - 4, 34, 34);
+      balls.forEach(b => {
+        g.fillStyle = b.mine ? "#f6cf2e" : "#e8465a";
+        g.fillRect(b.x - 5, b.y - 5, 10, 10);
+        g.fillStyle = b.mine ? "#fff0a0" : "#ff9aa4"; g.fillRect(b.x - 5, b.y - 5, 5, 5);
+      });
+      for (let i = 0; i < C.teamSize; i++) {
+        g.fillStyle = i < yourTeam ? "#3565e8" : "#2a2a44"; g.fillRect(A2.x + 12 + i * 14, A2.y + A2.h - 18, 10, 10);
+        g.fillStyle = foes[i] && foes[i].alive ? "#d8353f" : "#2a2a44"; g.fillRect(A2.x + 12 + i * 14, A2.y + 8, 10, 10);
+      }
+      if (cool > 0) {
+        g.fillStyle = "#141c60"; g.fillRect(youX - 16, YROW + 34, 32, 4);
+        g.fillStyle = "#f6cf2e"; g.fillRect(youX - 16, YROW + 34, 32 * clamp(1 - cool / C.throwCooldown, 0, 1), 4);
+      }
+      if (result !== null) {
+        dimScreen(0.35);
+        textCSh(result ? "BARON BUFF SECURED!" : "YOUR SQUAD IS OUT...", 384, A2.y + A2.h / 2 - 8, 3, result ? "#7ef87e" : "#ff8890");
+      }
+    },
+    onKey(k) {
+      if (result !== null) return;
+      if (k === " " && cool <= 0) { balls.push({ x: youX, y: YROW - 12, mine: true }); cool = C.throwCooldown; Snd.throwSnd(); }
+    },
+  };
+  game.activeChallenge.dbg = { foes, get youX() { return youX; }, get yourTeam() { return yourTeam; }, get result() { return result; } };
+  game.mode = "challenge";
+}
+
+// ---- RIFT HERALD: solo smite duel
+function smiteHerald(camp, done) {
+  let result = null, endT = 0;
+  const smite = makeSmite(CONFIG.SMITE.hp, ok => { result = ok; if (ok) Snd.smite(); else Snd.deny(); });
+  game.activeChallenge = {
+    update(dt) {
+      if (result !== null) { endT += dt; if (endT > 1.2) { game.activeChallenge = null; done({ success: result }); } return; }
+      smite.update(dt);
+    },
+    draw() {
+      arenaBox("THE RIFT HERALD", "SMITE INSIDE THE GOLD ZONE OR IT BURROWS AWAY");
+      const A = ARENA, cx = A.x + A.w / 2;
+      g.fillStyle = "#1a0f33"; g.fillRect(A.x, A.y, A.w, A.h);
+      g.drawImage(S.mon.herald, cx - 36, A.y + 26 + Math.sin(game.anim * 5) * 5, 72, 72);
+      smite.draw(cx, A.y + 166);
+      if (result !== null) textCSh(result ? "HERALD SECURED!" : "IT BURROWED AWAY...", 384, A.y + A.h / 2 + 58, 3, result ? "#7ef87e" : "#ff8890");
+    },
+    onKey(k) {
+      if (result !== null) return;
+      if (k === " " && !smite.over) smite.smite();
+      if (k === "Escape") result = false;
+    },
+  };
+  game.activeChallenge.dbg = { smite, get result() { return result; } };
+  game.mode = "challenge";
+}
+
+const GAMES = {
+  spear:     { desc: c => "CHASE IT DOWN: LAND " + CONFIG.SPEAR.hitsNeeded + " SPEAR THROWS ON " + c.name + ". (+" + c.gold + " GOLD)", run: spearThrow },
+  build:     { desc: c => "PROVE YOUR LOL KNOWLEDGE: BUILD THE ITEM FROM ITS COMPONENTS. (+" + c.gold + " GOLD)", run: itemBuild },
+  jhin:      { desc: c => "JHIN'S ULT: " + CONFIG.JHIN.shots + " SHOTS, HIT " + CONFIG.JHIN.hitsNeeded + " TARGETS TO TAKE " + c.name + "'S BUFF. (+" + c.gold + " GOLD)", run: jhinUlt },
+  relay:     { desc: () => "SKILL-SHOT RELAY: EVERY LANE LANDS THEIR SHOT, JUNGLE SMITES LAST!", run: skillshotRelay },
+  dodgeball: { desc: () => "MUNDO DODGEBALL ACROSS THE WARD LINE. LAST TEAM STANDING!", run: mundoDodgeball },
+  smite:     { desc: () => "THE RIFT HERALD! SMITE IT AND IT WILL FLATTEN AN ENEMY TOWER FOR FREE.", run: smiteHerald },
+};
+const TYPE_TITLES = { puzzle: "JUNGLE CAMP", buff: "BUFF CAMP", scuttle: "RIVER SCUTTLER", dragon: "DRAGON PIT", baron: "BARON PIT", herald: "HIDDEN OBJECTIVE" };
+function challengeFor(type) { return GAMES[CONFIG.CHALLENGE_MAP[type]] || GAMES.build; }
+
+// ------------------------------------------------ engine payouts
+function awardGold(n) { game.gold += n; game.goldEarned += n; Snd.gold(); }
+
+function finishCamp(camp, res) {
+  if (!res || !res.success) { say(camp.name + " SHRUGS YOU OFF. STEP BACK ON IT TO TRY AGAIN!"); return; }
+  camp.cleared = true; camp.clearedBy = "blue";
+  game.campsCleared++;
+  game.items.push(camp.item);
+  if (camp.type === "herald") {
+    const target = towers.find(t => t.team === "red" && !t.dead);
+    if (target) {
+      target.dead = true; game.towersDown++;
+      game.shake = 18; Snd.crumble();
+      say([
+        "THE HERALD CHARGES ACROSS THE MAZE...",
+        "IT FLATTENS AN ENEMY TOWER! (" + game.towersDown + "/3)",
+      ]);
+    } else {
+      awardGold(camp.gold);
+      say("NO TOWERS LEFT TO CHARGE - THE HERALD COUGHS UP " + camp.gold + " GOLD.");
+    }
+    return;
+  }
+  awardGold(camp.gold);
+  say(camp.name + " CLEARED! +" + camp.gold + " GOLD. FOUND: " + camp.item + "!");
+}
+
+function startPitFight(pit) {
+  game.enemyFightPit = pit;
+  say([
+    CONFIG.TEAM_RED.name + " BURSTS OUT OF THE CORN!",
+    "TEAM FIGHT AT THE " + pit.name + " PIT!",
+  ], {
+    onDone: () => challengeFor(pit.id).run(pit, res => finishPitFight(pit, res)),
+  });
+}
+function finishPitFight(pit, res) {
+  pit.done = true;
+  game.enemyFightPit = null;
+  const G = CONFIG.GOLD.teamfight;
+  if (res && res.success) {
+    pit.wonBy = "blue"; awardGold(G);
+    say([CONFIG.TEAM_BLUE.name + " WINS THE TEAM FIGHT!", "+" + G + " GOLD! " + pit.name + " IS YOURS."]);
+  } else {
+    pit.wonBy = "red"; game.enemyGold += G; Snd.deny();
+    say([CONFIG.TEAM_RED.name + " TAKES THE FIGHT... AND " + G + " GOLD.", "SHAKE IT OFF. THE JUNGLE AWAITS."]);
+  }
+}
+
+function bumpTower(tw) {
+  if (tw.team === "blue") { say("YOUR TOWER STANDS GUARD. " + CONFIG.TEAM_RED.name + " WOULD LOVE TO CHANGE THAT."); return; }
+  const cost = CONFIG.TOWER_COST;
+  if (game.gold < cost) {
+    Snd.deny();
+    say("THE TOWER'S LED BANK READS " + cost + " GOLD. YOU HAVE " + game.gold + ". HIT THE JUNGLE.");
+    return;
+  }
+  say("FEED " + cost + " GOLD INTO THE TOWER BANK AND BRING IT DOWN?", {
+    choices: ["SMASH IT", "NOT YET"],
+    onDone: (i) => {
+      if (i !== 0) return;
+      game.gold -= cost;
+      tw.dead = true; game.towersDown++;
+      game.shake = 16; Snd.crumble();
+      const left = 3 - game.towersDown;
+      say(left > 0
+        ? ["THE TOWER CRUMBLES INTO THE CORN!", left + " ENEMY TOWER" + (left > 1 ? "S" : "") + " LEFT."]
+        : ["THE TOWER CRUMBLES INTO THE CORN!", "THEIR NEXUS IS EXPOSED! GO END IT! (" + CONFIG.NEXUS_COST + " GOLD)"]);
+    },
+  });
+}
+
+function bumpNexus(nx) {
+  if (nx.team === "blue") { say("YOUR NEXUS HUMS SOFTLY. DEFEND IT WITH PRIDE."); return; }
+  if (game.towersDown < 3) {
+    Snd.deny();
+    say("THE NEXUS IS SHIELDED! DESTROY ALL 3 ENEMY TOWERS FIRST. (" + game.towersDown + "/3)");
+    return;
+  }
+  const cost = CONFIG.NEXUS_COST;
+  if (game.gold < cost) {
+    Snd.deny();
+    say("THE NEXUS BANK NEEDS " + cost + " GOLD TO OVERLOAD. YOU HAVE " + game.gold + ".");
+    return;
+  }
+  say("FEED " + cost + " GOLD INTO THE NEXUS AND END THE GAME?", {
+    choices: ["DESTROY IT", "SAVOR THE MOMENT"],
+    onDone: (i) => {
+      if (i !== 0) return;
+      game.gold -= cost;
+      nx.dead = true; game.shake = 24; Snd.crumble();
+      game.elapsed = performance.now() - game.startTime;
+      setTimeout(() => { game.mode = "victory"; }, 600);
+    },
+  });
+}
+
+function bumpCamp(camp) {
+  if (camp.cleared) return;
+  if (camp.side === "red") { say("THIS IS " + CONFIG.TEAM_RED.name + "'S JUNGLE. THEY'LL CLEAR IT THEMSELVES."); return; }
+  const ch = challengeFor(camp.type);
+  say([TYPE_TITLES[camp.type] + ": " + camp.name, ch.desc(camp)], {
+    choices: ["ATTEMPT CHALLENGE", "WALK AWAY"],
+    onDone: (i) => { if (i === 0) ch.run(camp, res => finishCamp(camp, res)); },
+  });
+}
+
+// ------------------------------------------------ movement + triggers
+let held = {};
+const DIRS = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0], w: [0, -1], s: [0, 1], a: [-1, 0], d: [1, 0] };
+
+function tryStep(dx, dy) {
+  const h = party.cells[0], nx = h.x + dx, ny = h.y + dy;
+  party.facing = dx < 0 ? "left" : dx > 0 ? "right" : dy < 0 ? "up" : "down";
+  if (!WALKABLE[tileAt(nx, ny)]) return;
+  const tw = towerAt(nx, ny); if (tw && !tw.dead) { bumpTower(tw); return; }
+  const nxe = nexusAt(nx, ny); if (nxe && !nxe.dead) { bumpNexus(nxe); return; }
+  const c = campAt(nx, ny); if (c && !c.cleared) { bumpCamp(c); return; }
+  if (monsterAt(nx, ny)) return;
+  for (let i = 0; i < 5; i++) party.from[i] = { x: party.cells[i].x, y: party.cells[i].y };
+  for (let i = 4; i > 0; i--) party.cells[i] = { x: party.cells[i - 1].x, y: party.cells[i - 1].y };
+  party.cells[0] = { x: nx, y: ny };
+  party.t = 0;
+}
+
+function onArrive() {
+  const h = party.cells[0];
+  for (const p of pits) {
+    if (!p.done && h.x >= p.rx0 && h.x <= p.rx1 && h.y >= p.ry0 && h.y <= p.ry1) { startPitFight(p); return; }
+  }
+}
+
+function currentObjective() {
+  if (game.towersDown >= 3) {
+    return game.gold >= CONFIG.NEXUS_COST ? "DESTROY THE NEXUS! (" + CONFIG.NEXUS_COST + "G)" : "EARN " + CONFIG.NEXUS_COST + "G FOR THE NEXUS";
+  }
+  if (game.gold >= CONFIG.TOWER_COST) return "DESTROY AN ENEMY TOWER (" + CONFIG.TOWER_COST + "G)";
+  return "EARN GOLD AT JUNGLE CAMPS";
+}
+
+// ------------------------------------------------ update
+let lastT = performance.now();
+function update(dt) {
+  game.anim += dt;
+  game.waterT += dt;
+  if (game.waterT > 0.34) { game.waterT = 0; game.waterFrame = (game.waterFrame + 1) % 3; }
+  if (game.shake > 0) game.shake = Math.max(0, game.shake - dt * 30);
+  game.toasts.forEach(t => t.t -= dt);
+  game.toasts = game.toasts.filter(t => t.t > 0);
+
+  if (game.mode === "challenge" && game.activeChallenge) game.activeChallenge.update(dt);
+  if (CONFIG.ENEMY.ENABLED && ["play", "dialog", "challenge"].includes(game.mode)) enemyUpdate(dt);
+
+  if (game.mode !== "play") return;
+  if (party.t < 1) {
+    party.t = Math.min(1, party.t + dt * 1000 / CONFIG.MOVE_MS);
+    if (party.t >= 1) onArrive();
+  }
+  if (party.t >= 1 && game.mode === "play") {
+    for (const k in DIRS) if (held[k]) { tryStep(DIRS[k][0], DIRS[k][1]); break; }
+  }
+}
+
+// ------------------------------------------------ drawing
+function memberPix(p, i) {
+  const c = p.cells[i], f = p.from[i], t = p.t;
+  return { x: lerp(f.x, c.x, t) * TS, y: lerp(f.y, c.y, t) * TS };
+}
+
+function draw() {
+  g.fillStyle = "#070d05"; g.fillRect(0, 0, VW, VH);
+  if (game.mode === "title") { drawTitle(); return; }
+  if (game.mode === "victory") { drawEndScreen(true); return; }
+  if (game.mode === "defeat") { drawEndScreen(false); return; }
+
+  const hp = memberPix(party, 0);
+  let camX = clamp(hp.x + TS / 2 - VW / 2, 0, MPX - VW);
+  let camY = clamp(hp.y + TS / 2 - VH / 2, 0, MPY - VH);
+  if (game.shake > 0) { camX += (Math.random() - 0.5) * game.shake; camY += (Math.random() - 0.5) * game.shake; }
+  camX = Math.round(camX); camY = Math.round(camY);
+
+  // tiles + edge treatments
+  const x0 = Math.floor(camX / TS), y0 = Math.floor(camY / TS);
+  const x1 = Math.min(MW - 1, Math.ceil((camX + VW) / TS)), y1 = Math.min(MH - 1, Math.ceil((camY + VH) / TS));
+  for (let ty = y0; ty <= y1; ty++) for (let tx = x0; tx <= x1; tx++) {
+    const t = tileAt(tx, ty);
+    const frames = tiles[t];
+    let img;
+    if (t === T.WATER) img = frames[game.waterFrame];
+    else if (t === T.SHALLOW) img = frames[Math.floor(game.anim * 3) % frames.length];
+    else img = frames[Math.floor(srand(tx, ty) * frames.length)];
+    const sx = tx * TS - camX, sy = ty * TS - camY;
+    g.drawImage(img, sx, sy, TS, TS);
+    if (t !== T.CORN) {
+      if (tileAt(tx, ty - 1) === T.CORN) {                 // corn casts shade south
+        const sh = g.createLinearGradient(0, sy, 0, sy + 14);
+        sh.addColorStop(0, "rgba(6,14,4,0.42)"); sh.addColorStop(1, "rgba(6,14,4,0)");
+        g.fillStyle = sh; g.fillRect(sx, sy, TS, 14);
+      }
+      if (t === T.WATER || t === T.SHALLOW) {              // foam at the banks
+        g.fillStyle = "rgba(210,232,255,0.55)";
+        if (![T.WATER, T.SHALLOW].includes(tileAt(tx - 1, ty))) g.fillRect(sx, sy, 3, TS);
+        if (![T.WATER, T.SHALLOW].includes(tileAt(tx + 1, ty))) g.fillRect(sx + TS - 3, sy, 3, TS);
+        if (![T.WATER, T.SHALLOW].includes(tileAt(tx, ty + 1))) g.fillRect(sx, sy + TS - 3, TS, 3);
+      }
+    }
+  }
+
+  // camps (herald stays hidden until you're close)
+  const head = party.cells[0];
+  for (const c of camps) {
+    const sx = c.x * TS - camX, sy = c.y * TS - camY;
+    if (sx < -TS * 2 || sy < -TS * 2 || sx > VW + TS || sy > VH + TS) continue;
+    if (c.hidden && !c.cleared && (Math.abs(c.x - head.x) > 4 || Math.abs(c.y - head.y) > 4)) continue;
+    if (c.cleared) { drawShadow(sx, sy, 30); g.drawImage(S.flag[c.clearedBy || "blue"], sx, sy, TS, TS); }
+    else {
+      const bob = Math.floor(game.anim * 2) % 2 ? 0 : -3;
+      drawShadow(sx, sy, 38);
+      g.drawImage(S.mon[campSpriteKey(c)], sx - 2, sy + bob - 2, TS + 4, TS + 4);
+    }
+  }
+  for (const p of pits) {
+    const sx = p.x * TS - camX, sy = p.y * TS - camY;
+    if (sx < -TS * 3 || sy < -TS * 3 || sx > VW + TS * 2 || sy > VH + TS * 2) continue;
+    if (!p.done) {
+      const bob = Math.floor(game.anim * 2) % 2 ? 0 : -4;
+      drawShadow(sx, sy + 8, 46);
+      g.drawImage(S.mon[p.id], sx - 12, sy - 12 + bob, 76, 76);
+    } else {
+      drawShadow(sx, sy, 30);
+      g.drawImage(S.flag[p.wonBy || "blue"], sx, sy, TS, TS);
+    }
+  }
+  for (const tw of towers) {
+    const sx = tw.x * TS - camX, sy = tw.y * TS - camY;
+    if (sx < -TS * 2 || sy < -TS * 2 || sx > VW + TS || sy > VH + TS) continue;
+    drawShadow(sx, sy, 42);
+    g.drawImage(tw.dead ? S.rubble : S.tower[tw.team], sx - 3, sy - 30, 54, 84);
+    if (!tw.dead && tw.team === "red") {
+      g.fillStyle = "rgba(10,8,26,0.85)"; g.fillRect(sx + 2, sy - 44, 44, 13);
+      textC(CONFIG.TOWER_COST + "G", sx + TS / 2, sy - 41, 1, "#f6cf2e");
+    }
+  }
+  for (const nx of nexuses) {
+    if (nx.dead) continue;
+    const sx = nx.x * TS - camX, sy = nx.y * TS - camY;
+    const bob = Math.sin(game.anim * 2.4) * 3;
+    const glow = 0.22 + 0.1 * Math.sin(game.anim * 3);
+    g.fillStyle = nx.team === "blue" ? "rgba(70,120,255," + glow + ")" : "rgba(255,80,90," + glow + ")";
+    g.beginPath(); g.arc(sx + TS / 2, sy + TS / 2 - 10, 34, 0, 7); g.fill();
+    drawShadow(sx, sy, 36);
+    g.drawImage(S.nexus[nx.team], sx - 3, sy - 30 + bob, 54, 84);
+  }
+
+  // enemy team (autonomous — or parked at a pit during a team fight)
+  const eWalkF = Math.floor(game.anim * 7) % 2;
+  for (let i = 4; i >= 0; i--) {
+    let ex, ey, facing = enemy.facing;
+    if (game.enemyFightPit) {
+      const p = game.enemyFightPit;
+      ex = (p.x - 2 + i) * TS; ey = (p.y - 1) * TS; facing = "down";
+    } else {
+      const mp = memberPix(enemy, i);
+      ex = mp.x; ey = mp.y;
+    }
+    const sx = ex - camX, sy = ey - camY;
+    if (sx < -TS || sy < -TS || sx > VW || sy > VH) continue;
+    drawShadow(sx, sy, 34);
+    drawChamp(i === 0 ? S.redLead : S.red, sx, sy, enemy.t < 1 ? eWalkF : 0, facing);
+    if (i === 0) {
+      label(CONFIG.TEAM_RED.roster[0], sx + TS / 2, sy - 14, "#ff9098");
+      if (enemy.dwell > 0 && enemy.need > 0) {              // busy bar while they clear
+        g.fillStyle = "#141c60"; g.fillRect(sx + 4, sy - 24, 40, 5);
+        g.fillStyle = "#ff5060"; g.fillRect(sx + 4, sy - 24, 40 * clamp(enemy.dwell / enemy.need, 0, 1), 5);
+      }
+    }
+  }
+  // your party
+  const walkF = party.t < 1 ? Math.floor(game.anim * 8) % 2 : 0;
+  for (let i = 4; i >= 0; i--) {
+    const mp = memberPix(party, i);
+    const sx = mp.x - camX, sy = mp.y - camY;
+    drawShadow(sx, sy, 34);
+    drawChamp(i === 0 ? S.blueLead : S.blue, sx, sy, walkF, party.facing);
+  }
+  { const mp = memberPix(party, 0); label(CONFIG.TEAM_BLUE.roster[0], mp.x - camX + TS / 2, mp.y - camY - 14, "#9fc0ff"); }
+
+  drawHUD();
+  drawToasts();
+  if (game.minimap && game.mode === "play") drawMinimap();
+  if (game.mode === "challenge" && game.activeChallenge) game.activeChallenge.draw();
+  if (game.mode === "dialog" && game.dialog) drawDialog();
+}
+
+function drawChamp(set, sx, sy, f, facing) {
+  const flip = facing === "left";
+  const frames = facing === "up" ? set.up : facing === "down" ? set.down : set.side;
+  const img = frames[f];
+  if (flip) {
+    g.save(); g.translate(sx + TS, sy); g.scale(-1, 1); g.drawImage(img, -3, -3, 54, 54); g.restore();
+  } else g.drawImage(img, sx - 3, sy - 3, 54, 54);
+}
+function label(str, cx, y, color) {
+  const w = textW(str, 1);
+  g.fillStyle = "rgba(8,10,34,0.8)"; g.fillRect(cx - w / 2 - 3, y - 2, w + 6, 11);
+  textC(str, cx, y, 1, color);
+}
+
+function drawHUD() {
+  windowBox(8, 8, 196, 56);
+  g.fillStyle = "#f6cf2e"; g.beginPath(); g.arc(26, 24, 6, 0, 7); g.fill();
+  g.fillStyle = "#b8922a"; g.fillRect(24, 21, 2, 6);
+  text("" + game.gold, 40, 17, 2, "#f6cf2e");
+  text("T1 " + game.enemyGold, 106, 17, 2, "#ff8890");
+  text("TWR " + game.towersDown + "/3", 22, 40, 2);
+  text("T1 " + game.enemyTowersDown + "/3", 118, 40, 2, "#ff8890");
+  windowBox(212, 8, 340, 32);
+  textC(currentObjective(), 382, 17, 2, "#f8f8f8");
+  const names = CONFIG.TEAM_BLUE.roster;
+  windowBox(608, 8, 152, 26 + names.length * 15);
+  text(CONFIG.TEAM_BLUE.name, 620, 16, 1, "#f6cf2e");
+  names.forEach((n, i) => text((i === 0 ? ">" : " ") + n, 620, 30 + i * 15, 1, i === 0 ? "#9fc0ff" : "#e0e0e0"));
+  windowBox(8, VH - 52, 300, 44);
+  const last = game.items.length ? game.items[game.items.length - 1] : "NONE YET";
+  text("ITEMS " + game.items.length + " [I]", 20, VH - 42, 1, "#f6cf2e");
+  text(last, 20, VH - 28, 1, "#e0e0e0");
+}
+
+function drawToasts() {
+  let y = 48;
+  for (const t of game.toasts.slice(-3)) {
+    const a = clamp(t.t / 0.6, 0, 1);
+    const w = textW(t.msg, 1) + 24;
+    g.fillStyle = "rgba(10,8,26," + 0.85 * a + ")";
+    g.fillRect(384 - w / 2, y, w, 17);
+    g.fillStyle = "rgba(255,80,96," + a + ")";
+    g.fillRect(384 - w / 2, y, 3, 17);
+    const prev = g.globalAlpha; g.globalAlpha = a;
+    textC(t.msg, 384, y + 5, 1, "#ffd7dc");
+    g.globalAlpha = prev;
+    y += 21;
+  }
+}
+
+let miniBase = null;
+function buildMinimap() {
+  const [c, x] = mkc(96, 96);
+  const cols = { [T.CORN]: "#123a11", [T.DIRT]: "#cda468", [T.WATER]: "#2c5ecf", [T.BASE]: "#a6adc0", [T.BRIDGE]: "#996b3d", [T.SHALLOW]: "#6fa2ea" };
+  for (let ty = 0; ty < MH; ty++) for (let tx = 0; tx < MW; tx++) {
+    x.fillStyle = cols[tileAt(tx, ty)]; x.fillRect(tx * 2, ty * 2, 2, 2);
+  }
+  miniBase = c;
+}
+function drawMinimap() {
+  const mx = VW - 110, my = VH - 110;
+  g.fillStyle = "#0c0a2a"; g.fillRect(mx - 4, my - 4, 104, 104);
+  g.fillStyle = "#f4f4f8"; g.fillRect(mx - 3, my - 3, 102, 102);
+  g.drawImage(miniBase, mx, my, 96, 96);
+  const dot = (tx, ty, col, s) => { g.fillStyle = col; g.fillRect(mx + tx * 2 - (s ? 1 : 0), my + ty * 2 - (s ? 1 : 0), s ? 4 : 2, s ? 4 : 2); };
+  for (const tw of towers) if (!tw.dead) dot(tw.x, tw.y, tw.team === "blue" ? "#6fa0ff" : "#ff6070", true);
+  for (const nx of nexuses) if (!nx.dead) dot(nx.x, nx.y, nx.team === "blue" ? "#b0e0ff" : "#ffd0d0", true);
+  for (const c of camps) if (!c.cleared && !c.hidden) dot(c.x, c.y, "#f6cf2e");
+  for (const p of pits) if (!p.done) dot(p.x, p.y, "#c060f8", true);
+  const h = party.cells[0];
+  if (Math.floor(game.anim * 4) % 2) dot(h.x, h.y, "#ffffff", true);
+  dot(enemy.cells[0].x, enemy.cells[0].y, "#ff2838", true);
+}
+
+function drawDialog() {
+  const d = game.dialog;
+  const lines = wrapText(d.pages[d.page], 50);
+  const hasChoices = d.choices && d.page === d.pages.length - 1;
+  const hgt = 46 + lines.length * 20 + (hasChoices ? d.choices.length * 20 + 6 : 0);
+  const y = VH - hgt - 14;
+  windowBox(40, y, VW - 80, hgt);
+  let ty = y + 18;
+  for (const ln of lines) { text(ln, 64, ty, 2); ty += 20; }
+  if (hasChoices) {
+    ty += 6;
+    d.choices.forEach((c, i) => {
+      text((d.sel === i ? ">" : " ") + c, 84, ty, 2, d.sel === i ? "#f6cf2e" : "#c8c8d8");
+      ty += 20;
+    });
+  } else if (Math.floor(game.anim * 3) % 2) {
+    text(">", VW - 74, y + hgt - 22, 2, "#f6cf2e");
+  }
+}
+
+function drawTitle() {
+  const sky = g.createLinearGradient(0, 0, 0, VH);
+  sky.addColorStop(0, "#191243"); sky.addColorStop(0.55, "#4a2a60"); sky.addColorStop(0.8, "#b04f36"); sky.addColorStop(1, "#1a1010");
+  g.fillStyle = sky; g.fillRect(0, 0, VW, VH);
+  for (let i = 0; i < 40; i++) {
+    const stx = (i * 97) % VW, sty = (i * 61) % 220;
+    if ((i + Math.floor(game.anim * 2)) % 7) { g.fillStyle = "rgba(255,255,255," + (0.3 + (i % 5) * 0.12) + ")"; g.fillRect(stx, sty, 2, 2); }
+  }
+  for (let ty = 8; ty < Math.ceil(VH / TS); ty++) for (let tx = 0; tx < Math.ceil(VW / TS); tx++)
+    g.drawImage(tiles[T.CORN][(tx + ty) % 3], tx * TS, ty * TS, TS, TS);
+  const shade = g.createLinearGradient(0, 8 * TS, 0, VH);
+  shade.addColorStop(0, "rgba(10,8,20,0.25)"); shade.addColorStop(1, "rgba(10,8,20,0.7)");
+  g.fillStyle = shade; g.fillRect(0, 8 * TS, VW, VH - 8 * TS);
+
+  windowBox(84, 40, 600, 300);
+  textCSh("RED BULL", 384, 76, 5, "#ff3038", "#5c0a12");
+  textCSh("SUMMONER'S MAZE", 384, 130, 5, "#f6cf2e", "#6b4a08");
+  textC(CONFIG.TEAM_BLUE.name + "  VS  " + CONFIG.TEAM_RED.name, 384, 196, 2, "#f8f8f8");
+  textC("THE RIFT, CARVED IN CORN.", 384, 226, 2, "#b8c0f8");
+  if (Math.floor(game.anim * 2) % 2) textCSh("- PRESS ENTER -", 384, 280, 3, "#f8f8f8");
+  windowBox(84, 352, 600, 132);
+  textC("ARROWS/WASD MOVE   ENTER/SPACE CONFIRM   ESC BACK", 384, 372, 1);
+  textC("ITEM PUZZLES, SPEAR THROWS, JHIN'S ULT = GOLD", 384, 394, 1, "#f6cf2e");
+  textC("SMASH 3 TOWERS (" + CONFIG.TOWER_COST + "G) THEN THE NEXUS (" + CONFIG.NEXUS_COST + "G)", 384, 412, 1, "#f6cf2e");
+  textC("TYLER1'S TEAM RUNS THEIR OWN JUNGLE - RACE THEM!", 384, 430, 1, "#ff9098");
+  textC("FIND THE HIDDEN RIFT HERALD...   I ITEMS  TAB MAP  M MUTE", 384, 456, 1, "#b8c0f8");
+}
+
+function drawEndScreen(won) {
+  if (!game.fanfared) { game.fanfared = true; if (won) Snd.fanfare(); else Snd.dirge(); }
+  for (let ty = 0; ty < Math.ceil(VH / TS); ty++) for (let tx = 0; tx < Math.ceil(VW / TS); tx++)
+    g.drawImage(tiles[T.CORN][(tx + ty) % 3], tx * TS, ty * TS, TS, TS);
+  dimScreen(won ? 0.6 : 0.75);
+  windowBox(104, 56, 560, 400);
+  if (won) {
+    textCSh("VICTORY!", 384, 92, 5, "#f6cf2e", "#6b4a08");
+    textC(CONFIG.TEAM_BLUE.name + " DESTROYS THE NEXUS!", 384, 152, 2, "#9fc0ff");
+  } else {
+    textCSh("DEFEAT...", 384, 92, 5, "#ff3f4d", "#4a0a12");
+    textC(CONFIG.TEAM_RED.name + " DESTROYS YOUR NEXUS!", 384, 152, 2, "#ff9098");
+  }
+  const mins = Math.floor(game.elapsed / 60000), secs = Math.floor(game.elapsed / 1000) % 60;
+  const rows = [
+    ["GOLD EARNED", game.goldEarned + "G"],
+    ["CAMPS CLEARED", game.campsCleared + ""],
+    ["ITEMS FOUND", game.items.length + ""],
+    ["TOWERS DESTROYED", game.towersDown + "/3"],
+    ["GAME TIME", mins + ":" + String(secs).padStart(2, "0")],
+  ];
+  let y = 204;
+  for (const [k, v] of rows) {
+    text(k, 168, y, 2, "#c8c8d8");
+    text(v, 470, y, 2, "#f6cf2e");
+    y += 30;
+  }
+  textC(won ? CONFIG.TEAM_RED.name + " RETREATS INTO THE CORN..." : "THE CORN SWALLOWS YOUR BANNERS...", 384, y + 14, 1, won ? "#ff8890" : "#c8c8d8");
+  if (Math.floor(game.anim * 2) % 2) textC("PRESS ENTER TO PLAY AGAIN", 384, 414, 2, "#f8f8f8");
+}
+
+// ------------------------------------------------ input
+window.addEventListener("keydown", (e) => {
+  Snd.init();
+  const k = e.key;
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " ", "Tab"].includes(k)) e.preventDefault();
+  if (k === "m" || k === "M") { Snd.muted = !Snd.muted; return; }
+
+  if (game.mode === "title") {
+    if (k === "Enter" || k === " ") startGame();
+    return;
+  }
+  if (game.mode === "victory" || game.mode === "defeat") {
+    if (k === "Enter") location.reload();
+    return;
+  }
+  if (game.mode === "dialog") {
+    const d = game.dialog;
+    const hasChoices = d.choices && d.page === d.pages.length - 1;
+    if (hasChoices && (k === "ArrowUp" || k === "w" || k === "W")) { d.sel = (d.sel + d.choices.length - 1) % d.choices.length; Snd.blip(); return; }
+    if (hasChoices && (k === "ArrowDown" || k === "s" || k === "S")) { d.sel = (d.sel + 1) % d.choices.length; Snd.blip(); return; }
+    if (k === "Escape") { closeDialog(hasChoices ? d.choices.length - 1 : null); return; }
+    if (k === "Enter" || k === " ") {
+      if (d.page < d.pages.length - 1) { d.page++; Snd.blip(); }
+      else { Snd.confirm(); closeDialog(hasChoices ? d.sel : null); }
+    }
+    return;
+  }
+  if (game.mode === "challenge") {
+    if (DIRS[k]) held[k] = true;
+    if (game.activeChallenge) game.activeChallenge.onKey(k);
+    return;
+  }
+  if (k === "Tab") { game.minimap = !game.minimap; return; }
+  if (k === "i" || k === "I") {
+    const list = game.items.length ? game.items.join(", ") : "NO ITEMS YET. HIT THE JUNGLE!";
+    say("BAG: " + list);
+    return;
+  }
+  if (DIRS[k]) held[k] = true;
+});
+window.addEventListener("keyup", (e) => { delete held[e.key]; });
+
+function startGame() {
+  game.mode = "play";
+  game.startTime = performance.now();
+  Snd.confirm();
+  resetParty();
+  resetEnemy();
+  enemy.active = CONFIG.ENEMY.ENABLED;
+  say([
+    "THE RIFT HAS BEEN CARVED INTO 12 ACRES OF CORN.",
+    CONFIG.TEAM_RED.name + " IS ALREADY MOVING - THEY RUN THEIR OWN JUNGLE, THEN COME FOR YOUR TOWERS.",
+    "CLEAR CAMPS FOR GOLD. SMASH THEIR TOWERS. DESTROY THE NEXUS FIRST. GO!",
+  ]);
+}
+
+// ------------------------------------------------ boot
+buildTiles();
+buildSprites();
+buildMap();
+buildEntities();
+buildMinimap();
+resetParty();
+resetEnemy();
+window.rift.camps = camps;
+window.rift.party = party;
+window.rift.enemy = enemy;
+window.rift.tileAt = tileAt;
+window.rift.step = tryStep;
+window.rift.heldKeys = () => held;
+// manual clock for consoles/tests: advance the game N seconds synchronously
+window.rift.pump = (secs, stepMs) => {
+  stepMs = stepMs || 33;
+  for (let i = 0; i < Math.ceil(secs * 1000 / stepMs); i++) update(stepMs / 1000);
+  lastT = performance.now();
+  draw();
+};
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
